@@ -451,11 +451,28 @@ export interface PeerMessage {
   body: string;
 }
 
+export type PeerRouteRejectCode =
+  | "not_configured"
+  | "wrong_chat"
+  | "not_bot"
+  | "not_protocol"
+  | "unsupported_version"
+  | "malformed_frame"
+  | "wrong_target"
+  | "self_message"
+  | "unknown_peer"
+  | "sender_mismatch"
+  | "missing_mention"
+  | "hop_limit";
+
 export type PeerRouteResult =
   | { ok: true; frame: PeerMessage }
-  | { ok: false; reason: string };
+  | { ok: false; code: PeerRouteRejectCode; reason: string };
 
+const COLLAB_MARKER = "[pi-collab";
 const COLLAB_PREFIX = "[pi-collab:v1 ";
+/** Migration alias emitted by an early, unpublished peer implementation. */
+const LEGACY_COLLAB_PREFIX = "[pi-collab ";
 const COLLAB_KEYS = new Set([
   "kind",
   "id",
@@ -473,14 +490,47 @@ function encodeHeaderValue(value: string): string {
   );
 }
 
-/** Public send/reply surfaces must never be allowed to forge peer frames. */
+interface LocatedPeerHeader {
+  start: number;
+  prefix: typeof COLLAB_PREFIX | typeof LEGACY_COLLAB_PREFIX;
+  legacy: boolean;
+}
+
+function locatePeerHeader(text: string): LocatedPeerHeader | null {
+  const start = text.indexOf(COLLAB_MARKER);
+  if (start < 0) return null;
+  if (text.startsWith(COLLAB_PREFIX, start)) {
+    return { start, prefix: COLLAB_PREFIX, legacy: false };
+  }
+  if (text.startsWith(LEGACY_COLLAB_PREFIX, start)) {
+    return { start, prefix: LEGACY_COLLAB_PREFIX, legacy: true };
+  }
+  return null;
+}
+
+/** Public send/reply surfaces must never be allowed to forge any peer version. */
 export function containsPeerProtocolFrame(text: string): boolean {
-  return text.includes(COLLAB_PREFIX);
+  return text.includes(COLLAB_MARKER);
 }
 
 /** Make model-authored text human-visible without letting it become a wire frame. */
 export function neutralizePeerProtocolFrames(text: string): string {
-  return text.replaceAll(COLLAB_PREFIX, "［pi-collab:v1 ");
+  return text.replaceAll(COLLAB_MARKER, "［pi-collab");
+}
+
+/** True only when the first recognized envelope uses the unversioned migration alias. */
+export function usesLegacyPeerProtocolFrame(text: string): boolean {
+  return locatePeerHeader(text)?.legacy ?? false;
+}
+
+function rejectedPeerFrameCode(
+  text: string,
+): Extract<PeerRouteRejectCode, "not_protocol" | "unsupported_version" | "malformed_frame"> {
+  const markerStart = text.indexOf(COLLAB_MARKER);
+  if (markerStart < 0) return "not_protocol";
+  const declaredVersion = text.slice(markerStart).match(/^\[pi-collab:([^\s\]]+)/u)?.[1];
+  if (declaredVersion && declaredVersion !== "v1") return "unsupported_version";
+  return "malformed_frame";
 }
 
 function decodeHeaderValue(value: string): string | null {
@@ -547,12 +597,13 @@ export function formatPeerMessage(frame: PeerMessage): string {
  * render an @mention before the protocol header.
  */
 export function parsePeerMessage(text: string): PeerMessage | null {
-  const start = text.indexOf(COLLAB_PREFIX);
-  if (start < 0) return null;
-  const end = text.indexOf("]", start + COLLAB_PREFIX.length);
+  const located = locatePeerHeader(text);
+  if (!located) return null;
+  const { start, prefix } = located;
+  const end = text.indexOf("]", start + prefix.length);
   if (end < 0) return null;
 
-  const header = text.slice(start + COLLAB_PREFIX.length, end).trim();
+  const header = text.slice(start + prefix.length, end).trim();
   if (!header) return null;
   const values = new Map<string, string>();
   for (const token of header.split(/\s+/)) {
@@ -604,42 +655,78 @@ export function parsePeerMessage(text: string): PeerMessage | null {
 
 /** Strictly authenticate and route a bot-authored collaboration event. */
 export function routePeerMessage(ev: InboundEvent, cfg: FeishuLinkConfig): PeerRouteResult {
-  if (!cfg.chatId) return { ok: false, reason: "chatId is not configured" };
+  if (!cfg.chatId) {
+    return { ok: false, code: "not_configured", reason: "chatId is not configured" };
+  }
   if (ev.chatId !== cfg.chatId) {
-    return { ok: false, reason: `chat ${ev.chatId} not configured` };
+    return { ok: false, code: "wrong_chat", reason: `chat ${ev.chatId} not configured` };
   }
   if (ev.senderType !== "bot") {
-    return { ok: false, reason: "sender is not a bot" };
+    return { ok: false, code: "not_bot", reason: "sender is not a bot" };
   }
   if (!cfg.agent.id || !cfg.agent.botId) {
-    return { ok: false, reason: "local agent identity is not configured" };
+    return {
+      ok: false,
+      code: "not_configured",
+      reason: "local agent identity is not configured",
+    };
   }
 
   const frame = parsePeerMessage(ev.text);
-  if (!frame) return { ok: false, reason: "missing or invalid pi-collab frame" };
+  if (!frame) {
+    const code = rejectedPeerFrameCode(ev.text);
+    const reason = code === "not_protocol"
+      ? "missing pi-collab frame"
+      : code === "unsupported_version"
+        ? "unsupported pi-collab protocol version"
+        : "malformed pi-collab frame";
+    return { ok: false, code, reason };
+  }
   if (frame.to !== cfg.agent.id) {
-    return { ok: false, reason: `message target ${frame.to} is not ${cfg.agent.id}` };
+    return {
+      ok: false,
+      code: "wrong_target",
+      reason: `message target ${frame.to} is not ${cfg.agent.id}`,
+    };
   }
   if (frame.from === cfg.agent.id) {
-    return { ok: false, reason: "self-authored peer message" };
+    return { ok: false, code: "self_message", reason: "self-authored peer message" };
   }
   if (ev.senderId === cfg.agent.botId) {
-    return { ok: false, reason: "message sender is the local bot" };
+    return { ok: false, code: "self_message", reason: "message sender is the local bot" };
   }
 
   const peer = cfg.peers.find((candidate) => candidate.id === frame.from);
-  if (!peer) return { ok: false, reason: `unknown peer ${frame.from}` };
+  if (!peer) {
+    return { ok: false, code: "unknown_peer", reason: `unknown peer ${frame.from}` };
+  }
   if (peer.botId !== ev.senderId) {
-    return { ok: false, reason: `sender ${ev.senderId} does not match peer ${frame.from}` };
+    return {
+      ok: false,
+      code: "sender_mismatch",
+      reason: `sender ${ev.senderId} does not match peer ${frame.from}`,
+    };
   }
   if (!(ev.mentions ?? []).includes(cfg.agent.botId)) {
-    return { ok: false, reason: `message does not mention local bot ${cfg.agent.botId}` };
+    return {
+      ok: false,
+      code: "missing_mention",
+      reason: `message does not mention local bot ${cfg.agent.botId}`,
+    };
   }
   if (frame.hop > frame.maxHops) {
-    return { ok: false, reason: `hop ${frame.hop} exceeds frame maxHops ${frame.maxHops}` };
+    return {
+      ok: false,
+      code: "hop_limit",
+      reason: `hop ${frame.hop} exceeds frame maxHops ${frame.maxHops}`,
+    };
   }
   if (frame.hop > cfg.maxPeerHops) {
-    return { ok: false, reason: `hop ${frame.hop} exceeds configured maxPeerHops ${cfg.maxPeerHops}` };
+    return {
+      ok: false,
+      code: "hop_limit",
+      reason: `hop ${frame.hop} exceeds configured maxPeerHops ${cfg.maxPeerHops}`,
+    };
   }
   return { ok: true, frame };
 }

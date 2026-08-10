@@ -26,7 +26,9 @@ communicates through its outbound Feishu WebSocket connection.
 - An agent-to-agent message must truly mention the target bot. Never authenticate routing from a
   rendered display name or string prefix.
 - Verify the configured chat, `sender_id`, target bot mention, peer ID, destination agent ID,
-  protocol version, wire ID, and hop limits before dispatch.
+  protocol version, wire ID, and hop limits before dispatch. The exact unversioned
+  `[pi-collab ...]` form is a deprecated receive-only alias for the complete v1 schema; never
+  interpret a missing version as the newest version and never emit the alias.
 - Only peer `request` messages create new peer work. A `response` may resume the one in-memory job
   waiting on its `parentId` only when the expected peer and conversation also match. Informational
   `note` messages stay out of model context and never become requests.
@@ -99,8 +101,8 @@ communicates through its outbound Feishu WebSocket connection.
   subscriptions are cleaned up.
 - Extensions must degrade gracefully: never throw out of handlers or break Pi. Log with the
   `[feishu-link]` prefix and expose actionable failures through `/feishu-status`.
-- General-purpose send/reply surfaces must reject the reserved `[pi-collab:v1 ` token. Only the
-  internal peer sender may emit a protocol frame.
+- General-purpose send/reply surfaces must reject the entire reserved `[pi-collab` namespace,
+  including legacy and unknown versions. Only the internal peer sender may emit a protocol frame.
 - File sends must resolve both cwd and target with `realpath`, stay inside cwd, and reject
   symlinks, non-regular files, missing paths, and remote URLs.
 - Terminal delivery failures stay in the bounded-attempt, process-local outbox under the same

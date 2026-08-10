@@ -330,6 +330,10 @@ A three-agent example turn is:
 The bridge enforces these invariants:
 
 - Wire kind is exactly `request`, `response`, or `note` in protocol v1.
+- The bridge always emits `[pi-collab:v1 ...]`. During migration it also accepts the exact
+  unversioned `[pi-collab ...]` receive alias using the same complete v1 schema and all the same
+  routing checks. The alias is not version negotiation: responses remain v1, and the legacy
+  sender should be upgraded.
 - Protocol IDs are bounded to 1–128 ASCII letters, digits, dot, underscore, colon, or hyphen;
   arbitrary display text belongs only in the body.
 - Only a verified `request` creates a peer work item. `response` resumes a matching in-memory
@@ -357,9 +361,14 @@ The bridge enforces these invariants:
   `feishu_send` whose `replyTo` is that origin, shares the auto-reply outbox/idempotency key and
   prevents `agent_settled` from sending a second payload. Send progress without `replyTo` when a
   later final auto-reply is still expected.
-- General-purpose send/reply commands and tools reject the reserved `[pi-collab:v1 ...]` header.
+- General-purpose send/reply commands and tools reject the entire reserved `[pi-collab...`
+  namespace, including legacy and unknown versions.
   Only the extension's private peer sender may construct it, so a model or human prompt cannot
   spoof peer identity, correlation, or hop values.
+- Malformed or unsupported protocol-like messages are surfaced only when they come from a
+  configured peer bot in the configured chat and truly mention this endpoint. Warnings are
+  rate-limited in the UI; `/feishu-status` and `/feishu-doctor` retain the rejection count and last
+  structured reason. Ordinary bot chatter remains silent.
 - Human and peer terminal replies use an in-memory outbox with the same idempotency key for at
   most six automatic delivery attempts. Exhausted items remain visible in `/feishu-status` for an
   operator-approved `/feishu-retry`; they are not silently discarded.

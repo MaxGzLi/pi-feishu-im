@@ -29,9 +29,11 @@ import {
   routePeerMessage,
   shouldHandle,
   truncate,
+  usesLegacyPeerProtocolFrame,
   type FeishuLinkConfig,
   type InboundEvent,
   type PeerMessage,
+  type PeerRouteRejectCode,
 } from "./core.ts";
 
 const EVENT_KEY = "im.message.receive_v1";
@@ -109,6 +111,17 @@ interface LinkState {
   consumerMode: "consume" | "subscribe" | "unknown";
   received: number;
   peerReceived: number;
+  legacyPeerReceived: number;
+  legacyPeerNoticeAt: Map<string, number>;
+  peerRejected: number;
+  peerRejectNoticeAt: Map<PeerRouteRejectCode, number>;
+  lastPeerReject: {
+    at: number;
+    messageId: string;
+    senderId: string;
+    code: PeerRouteRejectCode;
+    reason: string;
+  } | null;
   lastEventAt: number | null;
   messageDedup: RecentSet;
   wireDedup: RecentSet;
@@ -141,6 +154,11 @@ function freshState(): LinkState {
     consumerMode: "unknown",
     received: 0,
     peerReceived: 0,
+    legacyPeerReceived: 0,
+    legacyPeerNoticeAt: new Map(),
+    peerRejected: 0,
+    peerRejectNoticeAt: new Map(),
+    lastPeerReject: null,
     lastEventAt: null,
     messageDedup: new RecentSet(500),
     wireDedup: new RecentSet(500),
@@ -703,6 +721,49 @@ async function handlePeerFrame(state: LinkState, frame: PeerMessage): Promise<vo
   enqueue(state, job);
 }
 
+function reportRejectedPeerCandidate(
+  state: LinkState,
+  ev: InboundEvent,
+  code: PeerRouteRejectCode,
+  reason: string,
+): void {
+  const trustedPeer = state.cfg.peers.some((peer) => peer.botId === ev.senderId);
+  const targetsLocalEndpoint = Boolean(
+    state.cfg.agent.botId && (ev.mentions ?? []).includes(state.cfg.agent.botId),
+  );
+  if (
+    ev.chatId !== state.cfg.chatId ||
+    !trustedPeer ||
+    !targetsLocalEndpoint ||
+    !containsPeerProtocolFrame(ev.text)
+  ) return;
+
+  const now = Date.now();
+  const lastNoticeAt = state.peerRejectNoticeAt.get(code) ?? 0;
+  const shouldNotify = now - lastNoticeAt >= 60_000;
+  if (shouldNotify) state.peerRejectNoticeAt.set(code, now);
+  state.peerRejected++;
+  state.lastPeerReject = {
+    at: now,
+    messageId: ev.messageId,
+    senderId: ev.senderId,
+    code,
+    reason,
+  };
+  const warning =
+    `rejected peer protocol message ${ev.messageId} from ${ev.senderId} [${code}]: ${reason}`;
+  if (shouldNotify) {
+    log.warn(warning);
+    if (state.lastCtx?.hasUI) {
+      state.lastCtx.ui.notify(
+        `${warning}. Check that every endpoint runs the same pi-feishu-link version.`,
+        "warning",
+      );
+    }
+  }
+  setStatus(state);
+}
+
 async function handleInbound(pi: ExtensionAPI, state: LinkState, line: string): Promise<void> {
   const ev = parseEvent(line);
   if (!ev) return;
@@ -714,10 +775,25 @@ async function handleInbound(pi: ExtensionAPI, state: LinkState, line: string): 
   if (ev.senderType === "bot") {
     const peer = routePeerMessage(ev, state.cfg);
     if (peer.ok) {
+      if (usesLegacyPeerProtocolFrame(ev.text)) {
+        state.legacyPeerReceived++;
+        const now = Date.now();
+        const lastNoticeAt = state.legacyPeerNoticeAt.get(peer.frame.from) ?? 0;
+        const shouldNotify = now - lastNoticeAt >= 60_000;
+        const warning =
+          `accepted legacy unversioned peer frame ${peer.frame.id} from ${peer.frame.from}; ` +
+          "upgrade the sender so it emits [pi-collab:v1 ...]";
+        if (shouldNotify) {
+          state.legacyPeerNoticeAt.set(peer.frame.from, now);
+          log.warn(warning);
+          if (state.lastCtx?.hasUI) state.lastCtx.ui.notify(warning, "warning");
+        }
+      }
       await handlePeerFrame(state, peer.frame);
       setStatus(state);
       return;
     }
+    reportRejectedPeerCandidate(state, ev, peer.code, peer.reason);
     // Legacy v0.1 mode may opt in to bot-authored prefix commands. Peer configs
     // never use this path and setup always writes allowBots:false.
     const peerMode = Boolean(state.cfg.agent.id || state.cfg.agent.botId || state.cfg.peers.length > 0);
@@ -1149,7 +1225,15 @@ function setStatus(state: LinkState): void {
   if (state.degraded) {
     ctx.ui.setStatus(tag, `${tag}: ⚠️ ${state.degradeReason.slice(0, 60)}`);
   } else if (state.ready) {
-    ctx.ui.setStatus(tag, `${tag}: ${state.cfg.agent.id || "pi"} · q${state.queue.length} · wait${state.waiting.size}`);
+    const protocolHealth = [
+      state.legacyPeerReceived > 0 ? `legacy${state.legacyPeerReceived}` : "",
+      state.peerRejected > 0 ? `reject${state.peerRejected}` : "",
+    ].filter(Boolean).join(" · ");
+    ctx.ui.setStatus(
+      tag,
+      `${tag}: ${state.cfg.agent.id || "pi"} · q${state.queue.length} · wait${state.waiting.size}` +
+      (protocolHealth ? ` · ${protocolHealth}` : ""),
+    );
   } else {
     ctx.ui.setStatus(tag, `${tag}: starting…`);
   }
@@ -1181,6 +1265,14 @@ async function doctor(state: LinkState): Promise<string> {
   lines.push(`agent: ${state.cfg.agent.id || "missing"} / ${state.cfg.agent.botId || "missing botId"}`);
   lines.push(`peers: ${state.cfg.peers.map((peer) => `${peer.id}:${peer.botId}`).join(", ") || "none"}`);
   lines.push(`consumer: ${state.ready ? `ready (${state.consumerMode})` : state.degraded ? `FAIL — ${state.degradeReason}` : "not ready"}`);
+  lines.push(`peer protocol: ${state.legacyPeerReceived} legacy accepted / ${state.peerRejected} rejected`);
+  if (state.lastPeerReject) {
+    lines.push(
+      `last peer rejection: ${new Date(state.lastPeerReject.at).toISOString()} ` +
+      `${state.lastPeerReject.messageId} from ${state.lastPeerReject.senderId} ` +
+      `[${state.lastPeerReject.code}] — ${state.lastPeerReject.reason}`,
+    );
+  }
 
   if (state.cfg.profile && state.cfg.chatId) {
     const bots = await runLarkCli(
@@ -1434,6 +1526,14 @@ export default function feishuLinkExtension(pi: ExtensionAPI): void {
         `peers: ${state.cfg.peers.map((peer) => peer.id).join(", ") || "none"}`,
         `state: ${state.degraded ? `degraded — ${state.degradeReason}` : state.ready ? `listening (${state.consumerMode})` : "starting"}`,
         `events: ${state.received} total / ${state.peerReceived} peer`,
+        `peer protocol: ${state.legacyPeerReceived} legacy accepted / ${state.peerRejected} rejected`,
+        ...(state.lastPeerReject
+          ? [
+              `last peer rejection: ${new Date(state.lastPeerReject.at).toISOString()} ` +
+              `${state.lastPeerReject.messageId} from ${state.lastPeerReject.senderId} ` +
+              `[${state.lastPeerReject.code}] — ${state.lastPeerReject.reason}`,
+            ]
+          : []),
         `queue: ${state.queue.length}`,
         `active: ${state.active?.id ?? "none"}`,
         `waiting for peer: ${state.waiting.size}`,

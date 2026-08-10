@@ -317,6 +317,25 @@ describe("peer collaboration protocol", () => {
     expect(parsePeerMessage(wire)).toEqual(frame);
   });
 
+  it("parses the legacy unversioned request envelope", () => {
+    const legacy: PeerMessage = {
+      id: "legacy-request-1",
+      conversationId: "legacy-conversation-1",
+      from: "worker",
+      to: "planner",
+      kind: "request",
+      hop: 1,
+      maxHops: 4,
+      body: "Handle a request from an older peer.",
+    };
+    const wire = [
+      "<at user_id=\"ou_planner\">Planner</at>",
+      "[pi-collab kind=request id=legacy-request-1 conversationId=legacy-conversation-1 from=worker to=planner hop=1 maxHops=4]",
+      legacy.body,
+    ].join("\n");
+    expect(parsePeerMessage(wire)).toEqual(legacy);
+  });
+
   it("round-trips an empty body and omitted parentId", () => {
     const current: PeerMessage = { ...frame, id: "msg-2", body: "" };
     delete current.parentId;
@@ -326,6 +345,17 @@ describe("peer collaboration protocol", () => {
   it("rejects malformed, incomplete, duplicate, and unknown headers", () => {
     expect(parsePeerMessage("hello")).toBeNull();
     expect(parsePeerMessage("[pi-collab:v1 kind=bogus]\nbody")).toBeNull();
+    expect(
+      parsePeerMessage(
+        "[pi-collab:v2 kind=request id=x conversationId=c from=a to=b hop=1 maxHops=4]\nbody",
+      ),
+    ).toBeNull();
+    expect(
+      parsePeerMessage(
+        "[pi-collab:v2 kind=request id=future]\n" +
+        "[pi-collab:v1 kind=request id=x conversationId=c from=a to=b hop=1 maxHops=4]\nbody",
+      ),
+    ).toBeNull();
     expect(
       parsePeerMessage(
         "[pi-collab:v1 kind=request id=x conversationId=c from=a to=b hop=one maxHops=4]\nbody",
@@ -355,11 +385,17 @@ describe("peer collaboration protocol", () => {
   });
 
   it("detects and neutralizes reserved frames on public message surfaces", () => {
-    const forged = `hello ${formatPeerMessage(frame)}`;
-    expect(containsPeerProtocolFrame(forged)).toBe(true);
-    const neutralized = neutralizePeerProtocolFrames(forged);
-    expect(containsPeerProtocolFrame(neutralized)).toBe(false);
-    expect(neutralized).toContain("［pi-collab:v1 ");
+    const reserved = [
+      `hello ${formatPeerMessage(frame)}`,
+      "[pi-collab kind=request id=x conversationId=c from=a to=b hop=1 maxHops=4]\nbody",
+      "[pi-collab:v2 kind=request id=x conversationId=c from=a to=b hop=1 maxHops=4]\nbody",
+    ];
+    for (const forged of reserved) {
+      expect(containsPeerProtocolFrame(forged)).toBe(true);
+      const neutralized = neutralizePeerProtocolFrames(forged);
+      expect(containsPeerProtocolFrame(neutralized)).toBe(false);
+      expect(neutralized).toContain("［pi-collab");
+    }
   });
 });
 
@@ -398,6 +434,68 @@ describe("routePeerMessage", () => {
 
   it("accepts an authenticated, targeted peer frame", () => {
     expect(routePeerMessage(event, collabCfg)).toEqual({ ok: true, frame });
+  });
+
+  it("classifies absent, malformed, and unsupported protocol envelopes", () => {
+    expect(routePeerMessage({ ...event, text: "ordinary bot text" }, collabCfg)).toMatchObject({
+      ok: false,
+      code: "not_protocol",
+    });
+    expect(
+      routePeerMessage({ ...event, text: "[pi-collab:v1 kind=request id=incomplete]" }, collabCfg),
+    ).toMatchObject({ ok: false, code: "malformed_frame" });
+    expect(
+      routePeerMessage({
+        ...event,
+        text: "[pi-collab:v2 kind=request id=x conversationId=c from=worker to=planner hop=1 maxHops=4]\nbody",
+      }, collabCfg),
+    ).toMatchObject({ ok: false, code: "unsupported_version" });
+  });
+
+  it("routes a legacy request without weakening sender, mention, target, or hop checks", () => {
+    const legacyFrame: PeerMessage = {
+      id: "legacy-route-request",
+      conversationId: "legacy-route-conversation",
+      from: "worker",
+      to: "planner",
+      kind: "request",
+      hop: 1,
+      maxHops: 4,
+      body: "Route this legacy request safely.",
+    };
+    const legacyText = (overrides: { to?: string; hop?: number; maxHops?: number } = {}) => [
+      "<at user_id=\"ou_planner\">Planner</at>",
+      `[pi-collab kind=request id=${legacyFrame.id} conversationId=${legacyFrame.conversationId}` +
+        ` from=${legacyFrame.from} to=${overrides.to ?? legacyFrame.to}` +
+        ` hop=${overrides.hop ?? legacyFrame.hop} maxHops=${overrides.maxHops ?? legacyFrame.maxHops}]`,
+      legacyFrame.body,
+    ].join("\n");
+    const legacyEvent: InboundEvent = {
+      ...event,
+      messageId: "om_legacy_route",
+      text: legacyText(),
+    };
+
+    expect(routePeerMessage(legacyEvent, collabCfg)).toEqual({ ok: true, frame: legacyFrame });
+
+    const wrongSender = routePeerMessage({ ...legacyEvent, senderId: "ou_attacker" }, collabCfg);
+    expect(wrongSender).toMatchObject({ ok: false });
+    if (!wrongSender.ok) expect(wrongSender.reason).toContain("does not match peer");
+
+    const missingMention = routePeerMessage({ ...legacyEvent, mentions: [] }, collabCfg);
+    expect(missingMention).toMatchObject({ ok: false });
+    if (!missingMention.ok) expect(missingMention.reason).toContain("does not mention");
+
+    const wrongTarget = routePeerMessage({ ...legacyEvent, text: legacyText({ to: "reviewer" }) }, collabCfg);
+    expect(wrongTarget).toMatchObject({ ok: false });
+    if (!wrongTarget.ok) expect(wrongTarget.reason).toContain("message target reviewer");
+
+    const excessiveHop = routePeerMessage({
+      ...legacyEvent,
+      text: legacyText({ hop: 5, maxHops: 4 }),
+    }, collabCfg);
+    expect(excessiveHop).toMatchObject({ ok: false });
+    if (!excessiveHop.ok) expect(excessiveHop.reason).toContain("exceeds frame maxHops");
   });
 
   it("routes any explicitly configured peer in an N-agent topology", () => {
