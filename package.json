@@ -1,0 +1,49 @@
+{
+  "name": "pi-feishu-link",
+  "version": "0.1.0",
+  "description": "Run your Pi coding agent from Feishu IM — like Claude Code on Slack, but Feishu. Listen for @pi commands in a chat, run them in your local Pi session, and reply with the result. Zero runtime dependencies, powered by lark-cli.",
+  "license": "MIT",
+  "author": "pi-feishu-link contributors",
+  "type": "module",
+  "main": "./src/extension.ts",
+  "files": [
+    "src/",
+    "config/",
+    "skills/",
+    "README.md",
+    "AGENTS.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "pi",
+    "pi-agent",
+    "coding-agent",
+    "feishu",
+    "lark",
+    "im",
+    "chat",
+    "remote",
+    "extension",
+    "bridge"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/extension.ts"
+    ]
+  },
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check": "tsc --noEmit",
+    "prepublishOnly": "npm run check && npm test"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0",
+    "vitest": "^3.2.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
