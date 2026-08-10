@@ -71,6 +71,23 @@ pi install git:github.com/<you>/pi-feishu-link
 pi install /path/to/pi-feishu-link
 ```
 
+### One-shot setup on a new machine
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/<you>/pi-feishu-link/main/scripts/install.sh)
+```
+
+The script installs pi, lark-cli, and the extension (when missing), then runs an
+interactive wizard: pick the channel chat, resolve your open_id for the allowlist,
+writes `~/.pi/agent/feishu-link.jsonc`, and smoke-tests the event subscription.
+
+Useful environment variables:
+
+```bash
+PI_FEISHU_SOURCE=git:github.com/<you>/pi-feishu-link bash install.sh   # custom package source
+PI_FEISHU_CHAT=oc_xxx PI_FEISHU_OPEN_ID=ou_xxx bash install.sh        # skip the wizard (headless)
+```
+
 ## Configure
 
 The extension looks for `feishu-link.jsonc` in the project root, `.pi/feishu-link.jsonc`,
