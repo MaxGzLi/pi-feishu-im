@@ -53,6 +53,14 @@ type WorkOrigin =
   | { type: "peer"; request: PeerMessage }
   | { type: "local" };
 
+type OriginReplySource = "auto" | "feishu_reply" | "feishu_send";
+
+interface OriginReplyClaim {
+  state: "pending" | "delivered";
+  key: string;
+  source: OriginReplySource;
+}
+
 type SendUserContent = Parameters<ExtensionAPI["sendUserMessage"]>[0];
 type SendUserBlock = Exclude<SendUserContent, string>[number];
 type SendUserImage = Extract<SendUserBlock, { type: "image" }>;
@@ -74,6 +82,8 @@ interface WorkItem {
   waitingChildId?: string;
   waitingPeerId?: string;
   pendingPeerResponse?: PeerMessage;
+  /** First terminal reply to a human origin wins, including pending outbox delivery. */
+  originReply?: OriginReplyClaim;
 }
 
 interface PendingOutbound {
@@ -84,6 +94,8 @@ interface PendingOutbound {
   sending: boolean;
   timer?: ReturnType<typeof setTimeout>;
   send: () => Promise<ExecResult>;
+  onDelivered?: () => void;
+  onRejected?: () => void;
 }
 
 interface LinkState {
@@ -247,6 +259,8 @@ interface ExecResult {
   ok: boolean;
   output: string;
   error: string;
+  /** False means local validation rejected the request before lark-cli ran. */
+  attempted?: boolean;
 }
 
 function runProgram(
@@ -801,17 +815,20 @@ async function sendMessage(state: LinkState, opts: SendOptions): Promise<ExecRes
       ok: false,
       output: "",
       error: "plain Feishu send/reply cannot contain the reserved pi-collab protocol header; use feishu_delegate",
+      attempted: false,
     };
   }
   const chatId = opts.chatId ?? state.cfg.chatId;
-  if (!chatId) return { ok: false, output: "", error: "no chatId configured" };
+  if (!chatId) return { ok: false, output: "", error: "no chatId configured", attempted: false };
 
   const content: string[] = [];
   let kind = "";
   if (opts.file) {
     const cwd = state.lastCtx?.cwd ?? process.cwd();
     const file = toSendablePath(cwd, opts.file);
-    if (!file.ok) return { ok: false, output: "", error: file.error ?? "bad file path" };
+    if (!file.ok) {
+      return { ok: false, output: "", error: file.error ?? "bad file path", attempted: false };
+    }
     content.push("--file", file.value);
     kind = "file";
   } else if (opts.markdown !== undefined) {
@@ -821,7 +838,7 @@ async function sendMessage(state: LinkState, opts: SendOptions): Promise<ExecRes
     content.push("--text", truncate(opts.text, state.cfg.maxMessageLen));
     kind = "text";
   } else {
-    return { ok: false, output: "", error: "nothing to send" };
+    return { ok: false, output: "", error: "nothing to send", attempted: false };
   }
 
   const verb = opts.messageId ? "+messages-reply" : "+messages-send";
@@ -834,7 +851,7 @@ async function sendMessage(state: LinkState, opts: SendOptions): Promise<ExecRes
   const result = await runLarkCli(state, args);
   if (result.ok) log.info(`sent ${kind} to ${opts.messageId ?? chatId}`);
   else log.error(`send failed: ${result.error}`);
-  return result;
+  return { ...result, attempted: true };
 }
 
 function safeMentionName(name: string): string {
@@ -932,8 +949,18 @@ async function deliverOutbound(state: LinkState, item: PendingOutbound): Promise
   item.sending = false;
   if (state.stopping || state.outbox.get(item.key) !== item) return;
 
+  if (!result.ok && result.attempted === false) {
+    if (item.timer) clearTimeout(item.timer);
+    state.outbox.delete(item.key);
+    item.onRejected?.();
+    log.error(`outbound rejected before send (${item.description}): ${result.error}`);
+    setStatus(state);
+    return;
+  }
+
   if (result.ok) {
     if (item.timer) clearTimeout(item.timer);
+    item.onDelivered?.();
     state.outbox.delete(item.key);
     log.info(`delivered ${item.description}${item.attempts > 1 ? ` after ${item.attempts} attempts` : ""}`);
     if (state.outbox.size === 0 && state.degradeReason.startsWith("outbound delivery pending")) {
@@ -975,6 +1002,94 @@ async function queueOutbound(
   await deliverOutbound(state, item);
 }
 
+function activeHumanOriginJob(state: LinkState, messageId: string | undefined): WorkItem | null {
+  const job = state.active;
+  if (
+    !messageId ||
+    !job ||
+    !job.started ||
+    job.origin.type !== "human" ||
+    job.origin.messageId !== messageId
+  ) return null;
+  return job;
+}
+
+async function queueHumanOriginReply(
+  state: LinkState,
+  job: WorkItem,
+  source: OriginReplySource,
+  opts: Omit<SendOptions, "messageId" | "idempotencyKey">,
+): Promise<ExecResult> {
+  if (job.origin.type !== "human") {
+    return { ok: false, output: "", error: "human origin reply requires a human-origin job" };
+  }
+  if (job.originReply) {
+    return {
+      ok: false,
+      output: "",
+      error: `origin reply already ${job.originReply.state} via ${job.originReply.source}; no second reply was sent`,
+    };
+  }
+
+  const messageId = job.origin.messageId;
+  const key = `human:${messageId}`;
+  const claim: OriginReplyClaim = { state: "pending", key, source };
+  job.originReply = claim;
+  let latest: ExecResult = { ok: false, output: "", error: "origin reply delivery pending" };
+
+  await queueOutbound(state, {
+    key,
+    description: `reply to ${messageId}`,
+    send: async () => {
+      latest = await sendMessage(state, {
+        ...opts,
+        messageId,
+        // Explicit and automatic replies to one human origin intentionally
+        // share a stable key so an uncertain CLI result cannot create a
+        // second server-side message with different content.
+        idempotencyKey: messageId,
+      });
+      return latest;
+    },
+    onDelivered: () => {
+      if (job.originReply === claim) claim.state = "delivered";
+    },
+    onRejected: () => {
+      // Local validation failures never reached lark-cli, so they must not
+      // consume the job's one terminal reply slot or suppress auto-reply.
+      if (job.originReply === claim) job.originReply = undefined;
+    },
+  });
+
+  if (job.originReply !== claim) return latest;
+
+  // Also handles the defensive case where an item with this key already
+  // existed and queueOutbound delivered that first claimant instead.
+  if (!state.stopping && !state.outbox.has(key)) claim.state = "delivered";
+  if (claim.state === "delivered") {
+    return latest.ok ? latest : { ok: true, output: "origin reply already delivered", error: "" };
+  }
+  return {
+    ok: false,
+    output: latest.output,
+    error: `${latest.error || "send failed"}; the original reply is queued for retry and must not be sent again`,
+  };
+}
+
+async function sendToolMessage(
+  state: LinkState,
+  source: Exclude<OriginReplySource, "auto">,
+  toolCallId: string,
+  opts: SendOptions,
+): Promise<ExecResult> {
+  const originJob = activeHumanOriginJob(state, opts.messageId);
+  if (originJob) {
+    const { messageId: _messageId, idempotencyKey: _idempotencyKey, ...content } = opts;
+    return queueHumanOriginReply(state, originJob, source, content);
+  }
+  return sendMessage(state, { ...opts, idempotencyKey: toolCallId });
+}
+
 async function retryOutbox(state: LinkState): Promise<{ attempted: number; remaining: number }> {
   const items = [...state.outbox.values()].filter((item) => !item.sending);
   const now = Date.now();
@@ -995,16 +1110,9 @@ async function completeJob(
   options: { forcePeerReply?: boolean } = {},
 ): Promise<void> {
   if (job.origin.type === "human") {
-    if (state.cfg.autoReply) {
-      const messageId = job.origin.messageId;
-      await queueOutbound(state, {
-        key: `human:${messageId}`,
-        description: `reply to ${messageId}`,
-        send: () => sendMessage(state, {
-          text: neutralizePeerProtocolFrames(answer),
-          messageId,
-          idempotencyKey: messageId,
-        }),
+    if (state.cfg.autoReply && !job.originReply) {
+      await queueHumanOriginReply(state, job, "auto", {
+        text: neutralizePeerProtocolFrames(answer),
       });
     }
     return;
@@ -1490,6 +1598,10 @@ export default function feishuLinkExtension(pi: ExtensionAPI): void {
     label: "Send Feishu message",
     description: "Send text, markdown, or a project file to the configured Feishu group.",
     promptSnippet: "feishu_send — send a user-visible update or file to the Feishu group",
+    promptGuidelines: [
+      "For progress updates, omit replyTo so the job can still auto-reply with its final answer",
+      "Using replyTo for the active human origin claims its one terminal reply and suppresses the later auto-reply",
+    ],
     parameters: {
       type: "object",
       properties: {
@@ -1501,12 +1613,11 @@ export default function feishuLinkExtension(pi: ExtensionAPI): void {
       required: [],
     },
     async execute(toolCallId, params: { text?: string; markdown?: string; file?: string; replyTo?: string }) {
-      const result = await sendMessage(state, {
+      const result = await sendToolMessage(state, "feishu_send", toolCallId, {
         text: params.text,
         markdown: params.markdown,
         file: params.file,
         messageId: params.replyTo,
-        idempotencyKey: toolCallId,
       });
       if (!result.ok) throw new Error(result.error);
       return {
@@ -1521,6 +1632,10 @@ export default function feishuLinkExtension(pi: ExtensionAPI): void {
     label: "Reply to Feishu message",
     description: "Reply with plain text to a specific Feishu message id (om_xxx).",
     promptSnippet: "feishu_reply — reply to a specific Feishu message",
+    promptGuidelines: [
+      "Replying to the active human origin is terminal: do it once, then do not send another final reply",
+      "Use feishu_send without replyTo for a non-terminal progress update",
+    ],
     parameters: {
       type: "object",
       properties: {
@@ -1530,10 +1645,9 @@ export default function feishuLinkExtension(pi: ExtensionAPI): void {
       required: ["messageId", "text"],
     },
     async execute(toolCallId, params: { messageId: string; text: string }) {
-      const result = await sendMessage(state, {
+      const result = await sendToolMessage(state, "feishu_reply", toolCallId, {
         text: params.text,
         messageId: params.messageId,
-        idempotencyKey: toolCallId,
       });
       if (!result.ok) throw new Error(result.error);
       return {

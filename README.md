@@ -353,6 +353,10 @@ The bridge enforces these invariants:
   the nested-hop bound.
 - A settled peer-origin job sends exactly one correlated `response`; peer mode refuses to start
   unless `autoReplyPeers` is enabled.
+- The first terminal reply to a human origin wins. A successful or pending `feishu_reply`, or a
+  `feishu_send` whose `replyTo` is that origin, shares the auto-reply outbox/idempotency key and
+  prevents `agent_settled` from sending a second payload. Send progress without `replyTo` when a
+  later final auto-reply is still expected.
 - General-purpose send/reply commands and tools reject the reserved `[pi-collab:v1 ...]` header.
   Only the extension's private peer sender may construct it, so a model or human prompt cannot
   spoof peer identity, correlation, or hop values.
@@ -434,6 +438,8 @@ npm test
 The extension is TypeScript loaded directly by Pi through jiti; there is no build step. Pure
 protocol/config/state logic belongs in `src/core.ts`, integration glue belongs in
 `src/extension.ts`, and setup behavior belongs in `skills/feishu-link-setup/`.
+The Skill's `agents/openai.yaml` is optional OpenAI/Codex interface metadata; Pi discovers the
+Skill from `package.json`'s `pi.skills` entry and `SKILL.md`, independently of that file.
 
 ## License
 

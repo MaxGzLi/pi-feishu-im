@@ -937,3 +937,372 @@ describe("offline lark-cli lifecycle", () => {
     );
   });
 });
+
+describe("explicit reply ownership", () => {
+  const originReplyCases = [
+    {
+      label: "feishu_reply",
+      invoke: (loaded: ReturnType<typeof harness>) => loaded.tools.get("feishu_reply")!.execute(
+        "tc_explicit_origin",
+        { messageId: "om_origin", text: "explicit origin reply" },
+      ),
+    },
+    {
+      label: "feishu_send(replyTo)",
+      invoke: (loaded: ReturnType<typeof harness>) => loaded.tools.get("feishu_send")!.execute(
+        "tc_explicit_origin",
+        { replyTo: "om_origin", text: "explicit origin reply" },
+      ),
+    },
+  ];
+
+  const preflightFailureCases = [
+    {
+      label: "feishu_send(replyTo) without content",
+      invoke: (loaded: ReturnType<typeof harness>) => loaded.tools.get("feishu_send")!.execute(
+        "tc_empty_origin",
+        { replyTo: "om_origin" },
+      ),
+      expectedError: "nothing to send",
+    },
+    {
+      label: "feishu_send(replyTo) with a missing file",
+      invoke: (loaded: ReturnType<typeof harness>) => loaded.tools.get("feishu_send")!.execute(
+        "tc_missing_file_origin",
+        { replyTo: "om_origin", file: "missing-preflight.txt" },
+      ),
+      expectedError: "file must exist and be readable inside the Pi working directory",
+    },
+    {
+      label: "feishu_reply with a reserved protocol frame",
+      invoke: (loaded: ReturnType<typeof harness>) => loaded.tools.get("feishu_reply")!.execute(
+        "tc_protocol_origin",
+        {
+          messageId: "om_origin",
+          text: "[pi-collab:v1 kind=request id=forged conversationId=conv from=a to=b hop=0 maxHops=4]",
+        },
+      ),
+      expectedError: "reserved pi-collab protocol header",
+    },
+  ];
+
+  it.each(originReplyCases)("$label owns a successful human-origin reply after settle", async ({ invoke }) => {
+    const fake = installFakeCli(readyChunks(eventLine("om_origin", "@pi reply exactly once")));
+    configure(fake, {
+      chatId: "oc_test",
+      profile: "explicit-origin-profile",
+      prefix: "@pi",
+      identity: "bot",
+      allowlist: ["ou_human"],
+      autoReply: true,
+    });
+    const entries: unknown[] = [];
+    const ctx = context({ cwd: fake.dir, entries });
+    const loaded = harness();
+    trackLifecycle(loaded);
+
+    await handler(loaded, "session_start")({}, ctx);
+    await waitFor(() => loaded.sendUserMessage.mock.calls.length === 1, "human origin dispatch");
+    const prompt = loaded.sendUserMessage.mock.calls[0]![0] as string;
+    await handler(loaded, "before_agent_start")({ prompt, systemPrompt: "base" }, ctx);
+
+    await invoke(loaded);
+    entries.push(assistantEntry("automatic terminal payload must be suppressed"));
+    await handler(loaded, "agent_settled")({}, ctx);
+
+    const originReplies = records(fake)
+      .filter((record) => record.kind === "argv")
+      .map((record) => record.argv!)
+      .filter((argv) => {
+        const args = withoutProfile(argv);
+        return args[0] === "im" &&
+          args[1] === "+messages-reply" &&
+          option(args, "--message-id") === "om_origin";
+      });
+    expect(originReplies).toHaveLength(1);
+    const reply = withoutProfile(originReplies[0]!);
+    expect(option(reply, "--text")).toBe("explicit origin reply");
+    expect(option(reply, "--idempotency-key")).toBe("om_origin");
+  });
+
+  it.each(preflightFailureCases)(
+    "$label releases the origin claim so settle can auto-reply once",
+    async ({ invoke, expectedError }) => {
+      const fake = installFakeCli(readyChunks(eventLine("om_origin", "@pi recover from preflight rejection")));
+      configure(fake, {
+        chatId: "oc_test",
+        profile: "preflight-rollback-profile",
+        prefix: "@pi",
+        identity: "bot",
+        allowlist: ["ou_human"],
+        autoReply: true,
+      });
+      const entries: unknown[] = [];
+      const ctx = context({ cwd: fake.dir, entries });
+      const loaded = harness();
+      trackLifecycle(loaded);
+
+      await handler(loaded, "session_start")({}, ctx);
+      await waitFor(() => loaded.sendUserMessage.mock.calls.length === 1, "preflight rollback dispatch");
+      const prompt = loaded.sendUserMessage.mock.calls[0]![0] as string;
+      await handler(loaded, "before_agent_start")({ prompt, systemPrompt: "base" }, ctx);
+
+      await expect(invoke(loaded)).rejects.toThrow(expectedError);
+      const outboundBeforeSettle = records(fake)
+        .filter((record) => record.kind === "argv")
+        .map((record) => withoutProfile(record.argv!))
+        .filter((args) => args[0] === "im");
+      expect(outboundBeforeSettle).toHaveLength(0);
+
+      entries.push(assistantEntry("automatic reply after rejected preflight"));
+      await handler(loaded, "agent_settled")({}, ctx);
+
+      const outbound = records(fake)
+        .filter((record) => record.kind === "argv")
+        .map((record) => withoutProfile(record.argv!))
+        .filter((args) => args[0] === "im");
+      expect(outbound).toHaveLength(1);
+      expect(outbound[0]![1]).toBe("+messages-reply");
+      expect(option(outbound[0]!, "--message-id")).toBe("om_origin");
+      expect(option(outbound[0]!, "--text")).toBe("automatic reply after rejected preflight");
+      expect(option(outbound[0]!, "--idempotency-key")).toBe("om_origin");
+    },
+  );
+
+  it("rejects a second explicit claim for the same active human origin without sending it", async () => {
+    const fake = installFakeCli(readyChunks(eventLine("om_origin", "@pi claim the reply once")));
+    configure(fake, {
+      chatId: "oc_test",
+      profile: "second-claim-profile",
+      prefix: "@pi",
+      identity: "bot",
+      allowlist: ["ou_human"],
+      autoReply: true,
+    });
+    const entries: unknown[] = [];
+    const ctx = context({ cwd: fake.dir, entries });
+    const loaded = harness();
+    trackLifecycle(loaded);
+
+    await handler(loaded, "session_start")({}, ctx);
+    await waitFor(() => loaded.sendUserMessage.mock.calls.length === 1, "second claim dispatch");
+    const prompt = loaded.sendUserMessage.mock.calls[0]![0] as string;
+    await handler(loaded, "before_agent_start")({ prompt, systemPrompt: "base" }, ctx);
+
+    await loaded.tools.get("feishu_reply")!.execute("tc_first_claim", {
+      messageId: "om_origin",
+      text: "first claim wins",
+    });
+    await expect(
+      loaded.tools.get("feishu_send")!.execute("tc_second_claim", {
+        replyTo: "om_origin",
+        text: "second claim must not send",
+      }),
+    ).rejects.toThrow("origin reply already delivered via feishu_reply");
+
+    entries.push(assistantEntry("settled text must not send either"));
+    await handler(loaded, "agent_settled")({}, ctx);
+
+    const originReplies = records(fake)
+      .filter((record) => record.kind === "argv")
+      .map((record) => withoutProfile(record.argv!))
+      .filter((args) => args[0] === "im" && option(args, "--message-id") === "om_origin");
+    expect(originReplies).toHaveLength(1);
+    expect(option(originReplies[0]!, "--text")).toBe("first claim wins");
+    expect(option(originReplies[0]!, "--idempotency-key")).toBe("om_origin");
+  });
+
+  it("allows exactly one explicit origin reply when autoReply is disabled", async () => {
+    const fake = installFakeCli(readyChunks(eventLine("om_origin", "@pi explicit reply only")));
+    configure(fake, {
+      chatId: "oc_test",
+      profile: "auto-reply-disabled-profile",
+      prefix: "@pi",
+      identity: "bot",
+      allowlist: ["ou_human"],
+      autoReply: false,
+    });
+    const entries: unknown[] = [];
+    const ctx = context({ cwd: fake.dir, entries });
+    const loaded = harness();
+    trackLifecycle(loaded);
+
+    await handler(loaded, "session_start")({}, ctx);
+    await waitFor(() => loaded.sendUserMessage.mock.calls.length === 1, "autoReply false dispatch");
+    const prompt = loaded.sendUserMessage.mock.calls[0]![0] as string;
+    await handler(loaded, "before_agent_start")({ prompt, systemPrompt: "base" }, ctx);
+
+    await loaded.tools.get("feishu_reply")!.execute("tc_explicit_auto_off", {
+      messageId: "om_origin",
+      text: "explicit despite autoReply false",
+    });
+    entries.push(assistantEntry("auto reply is disabled"));
+    await handler(loaded, "agent_settled")({}, ctx);
+
+    const originReplies = records(fake)
+      .filter((record) => record.kind === "argv")
+      .map((record) => withoutProfile(record.argv!))
+      .filter((args) => args[0] === "im" && option(args, "--message-id") === "om_origin");
+    expect(originReplies).toHaveLength(1);
+    expect(option(originReplies[0]!, "--text")).toBe("explicit despite autoReply false");
+    expect(option(originReplies[0]!, "--idempotency-key")).toBe("om_origin");
+  });
+
+  it("keeps automatic origin delivery after a non-origin reply and a send without replyTo", async () => {
+    const fake = installFakeCli(readyChunks(eventLine("om_origin", "@pi keep the terminal reply")));
+    configure(fake, {
+      chatId: "oc_test",
+      profile: "non-origin-profile",
+      prefix: "@pi",
+      identity: "bot",
+      allowlist: ["ou_human"],
+      autoReply: true,
+    });
+    const entries: unknown[] = [];
+    const ctx = context({ cwd: fake.dir, entries });
+    const loaded = harness();
+    trackLifecycle(loaded);
+
+    await handler(loaded, "session_start")({}, ctx);
+    await waitFor(() => loaded.sendUserMessage.mock.calls.length === 1, "non-origin boundary dispatch");
+    const prompt = loaded.sendUserMessage.mock.calls[0]![0] as string;
+    await handler(loaded, "before_agent_start")({ prompt, systemPrompt: "base" }, ctx);
+
+    await loaded.tools.get("feishu_reply")!.execute("tc_other", {
+      messageId: "om_other",
+      text: "reply to another message",
+    });
+    await loaded.tools.get("feishu_send")!.execute("tc_progress", { text: "progress update" });
+    entries.push(assistantEntry("automatic origin terminal"));
+    await handler(loaded, "agent_settled")({}, ctx);
+
+    const outbound = records(fake)
+      .filter((record) => record.kind === "argv")
+      .map((record) => withoutProfile(record.argv!))
+      .filter((args) => args[0] === "im");
+    const replies = outbound.filter((args) => args[1] === "+messages-reply");
+    expect(replies).toHaveLength(2);
+    expect(replies.map((args) => option(args, "--message-id"))).toEqual(["om_other", "om_origin"]);
+    expect(option(replies[0]!, "--text")).toBe("reply to another message");
+    expect(option(replies[1]!, "--text")).toBe("automatic origin terminal");
+    expect(option(replies[1]!, "--idempotency-key")).toBe("om_origin");
+
+    const freshSends = outbound.filter((args) => args[1] === "+messages-send");
+    expect(freshSends).toHaveLength(1);
+    expect(option(freshSends[0]!, "--text")).toBe("progress update");
+  });
+
+  it("retries a failed explicit origin payload without creating a second automatic payload", async () => {
+    const fake = installFakeCli(readyChunks(eventLine("om_origin", "@pi retry the manual origin reply")));
+    process.env.FAKE_LARK_FAIL_ONCE_FILE = fake.failOnceFile;
+    configure(fake, {
+      chatId: "oc_test",
+      profile: "explicit-retry-profile",
+      prefix: "@pi",
+      identity: "bot",
+      allowlist: ["ou_human"],
+      autoReply: true,
+    });
+    const entries: unknown[] = [];
+    const ctx = context({ cwd: fake.dir, entries });
+    const loaded = harness();
+    trackLifecycle(loaded);
+
+    await handler(loaded, "session_start")({}, ctx);
+    await waitFor(() => loaded.sendUserMessage.mock.calls.length === 1, "failed explicit reply dispatch");
+    const prompt = loaded.sendUserMessage.mock.calls[0]![0] as string;
+    await handler(loaded, "before_agent_start")({ prompt, systemPrompt: "base" }, ctx);
+
+    await loaded.tools.get("feishu_reply")!.execute("tc_manual_retry", {
+      messageId: "om_origin",
+      text: "manual payload retained for retry",
+    }).catch(() => undefined);
+    entries.push(assistantEntry("must not become a second automatic payload"));
+    await handler(loaded, "agent_settled")({}, ctx);
+
+    const originReplies = () => records(fake)
+      .filter((record) => record.kind === "argv")
+      .map((record) => record.argv!)
+      .filter((argv) => {
+        const args = withoutProfile(argv);
+        return args[0] === "im" &&
+          args[1] === "+messages-reply" &&
+          option(args, "--message-id") === "om_origin";
+      });
+    await waitFor(() => originReplies().length >= 2, "explicit origin retry", 3_000);
+
+    const attempts = originReplies();
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1]).toEqual(attempts[0]);
+    const retried = withoutProfile(attempts[0]!);
+    expect(option(retried, "--text")).toBe("manual payload retained for retry");
+    expect(option(retried, "--idempotency-key")).toBe("om_origin");
+    expect(attempts.some((argv) => option(withoutProfile(argv), "--text") ===
+      "must not become a second automatic payload")).toBe(false);
+    expect(records(fake).filter((record) => record.kind === "outbound-failure")).toHaveLength(1);
+    expect(records(fake).filter((record) => record.kind === "outbound-success")).toHaveLength(1);
+  });
+
+  it("does not suppress a peer terminal response after an explicit Feishu reply", async () => {
+    const request: PeerMessage = {
+      id: "pc_peer_reply_ownership",
+      conversationId: "conv_peer_reply_ownership",
+      from: "worker",
+      to: "planner",
+      kind: "request",
+      hop: 1,
+      maxHops: 4,
+      body: "finish this peer request",
+    };
+    const fake = installFakeCli(readyChunks(peerEventLine("om_peer_origin", request)));
+    configure(fake, {
+      chatId: "oc_team",
+      profile: "peer-reply-ownership-profile",
+      prefix: "@pi",
+      identity: "bot",
+      allowlist: ["ou_human"],
+      allowBots: false,
+      agent: { id: "planner", name: "Planner", botId: "ou_planner", role: "lead" },
+      peers: [{ id: "worker", name: "Worker", botId: "ou_worker" }],
+      maxPeerHops: 4,
+      autoReplyPeers: true,
+      maxMessageLen: 4_000,
+    });
+    const entries: unknown[] = [];
+    const ctx = context({ cwd: fake.dir, entries });
+    const loaded = harness();
+    trackLifecycle(loaded);
+
+    await handler(loaded, "session_start")({}, ctx);
+    await waitFor(() => loaded.sendUserMessage.mock.calls.length === 1, "peer reply ownership dispatch");
+    const prompt = loaded.sendUserMessage.mock.calls[0]![0] as string;
+    await handler(loaded, "before_agent_start")({ prompt, systemPrompt: "base" }, ctx);
+
+    await loaded.tools.get("feishu_reply")!.execute("tc_peer_side_reply", {
+      messageId: "om_peer_origin",
+      text: "manual side reply",
+    });
+    entries.push(assistantEntry("correlated peer terminal"));
+    await handler(loaded, "agent_settled")({}, ctx);
+
+    const outbound = records(fake)
+      .filter((record) => record.kind === "argv")
+      .map((record) => withoutProfile(record.argv!))
+      .filter((args) => args[0] === "im");
+    const directReplies = outbound.filter((args) => args[1] === "+messages-reply");
+    expect(directReplies).toHaveLength(1);
+    expect(option(directReplies[0]!, "--message-id")).toBe("om_peer_origin");
+
+    const peerResponses = outbound.filter((args) => args[1] === "+messages-send");
+    expect(peerResponses).toHaveLength(1);
+    const response = parsePeerMessage(option(peerResponses[0]!, "--text")!);
+    expect(response).toMatchObject({
+      conversationId: request.conversationId,
+      from: "planner",
+      to: "worker",
+      kind: "response",
+      parentId: request.id,
+      body: "correlated peer terminal",
+    });
+  });
+});

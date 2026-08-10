@@ -33,6 +33,10 @@ communicates through its outbound Feishu WebSocket connection.
 - Suppress recent duplicate Feishu deliveries by `message_id`, not `event_id`, and recent peer
   frames by wire ID. In v0.2 these are bounded, process-local `RecentSet` instances.
 - Independent jobs run FIFO. Do not overwrite a pending reply or steer an unrelated running job.
+- The first terminal reply to a human origin wins. An explicit `feishu_reply`, or
+  `feishu_send` with `replyTo` equal to that origin, must atomically claim the same outbox and
+  idempotency key used by settle-time auto-reply. Pending and delivered claims both suppress a
+  second payload; progress sends without `replyTo` do not.
 - Interactive, RPC, and extension-injected prompts must not steer a Feishu-origin job; isolate them
   as local work, and bind `before_agent_start` only to the exact current dispatch marker.
 - `feishu_delegate` must terminate the current turn, store the parent in the in-memory waiting map,
@@ -121,6 +125,8 @@ At minimum, maintain tests for:
 - stdout/stderr records split across arbitrary subprocess chunks;
 - profile isolation in every generated `lark-cli` argument vector;
 - graceful SIGTERM shutdown and non-restarting consumer-conflict failures.
+- explicit human-origin replies suppressing settle-time auto-reply, including uncertain delivery
+  retries with identical payload and idempotency key.
 
 Run:
 
