@@ -1,23 +1,50 @@
-// pi-feishu-link config (JSONC — comments allowed).
-// Fill in chatId below, then restart pi (or /reload) to activate.
+// pi-feishu-link endpoint config (JSONC — comments allowed).
+// Run /feishu-setup for an interactive setup, or fill this template manually.
+// Never put appSecret or access tokens in this file.
 {
-  // The chat that is the command channel (oc_xxx). Find it with:
-  //   lark-cli im +chats-list --as bot
-  "chatId": "",
+  // Shared Feishu collaboration group.
+  "chatId": "oc_shared_group",
+  "identity": "bot",
+  "allowBots": false,
 
-  // Messages starting with this prefix trigger pi. "" = respond to everything.
+  // LOCAL lark-cli profile for this endpoint's Feishu app/bot.
+  // This stays on this machine and is not included in a pairing manifest.
+  "profile": "pi-planner",
+
+  // This Pi endpoint's public collaboration identity.
+  "agent": {
+    "id": "planner",
+    "name": "Planner",
+    "botId": "ou_planner_bot",
+    "role": "planner"
+  },
+
+  // Exact peer identities allowed to send protocol requests.
+  // botId is the bot open_id, not its display name or app secret.
+  "peers": [
+    {
+      "id": "builder",
+      "name": "Builder",
+      "botId": "ou_builder_bot"
+    }
+  ],
+
+  // Compatibility trigger for human messages. Peer routing uses the structured
+  // protocol plus a real mention and does not depend on this string.
   "prefix": "@pi",
 
-  // lark-cli identity used for both listening and sending.
-  "identity": "bot",
+  // Human sender open_ids allowed to command this endpoint. Peer bots are
+  // authorized only through peers[].botId.
+  "allowlist": ["ou_human_operator"],
 
-  // Sender open_ids allowed to command pi. Empty = anyone in the chat.
-  // Strongly recommended for group chats. Find your open_id with:
-  //   lark-cli contact +resolve --name "Your Name"
-  "allowlist": [],
+  // Bound nested planner <-> builder delegation.
+  "maxPeerHops": 4,
 
-  "allowBots": false,
+  // Automatically send the settled result of a verified peer request back to
+  // that peer. Responses are correlated and never reinterpreted as requests.
+  "autoReplyPeers": true,
+
   "maxMessageLen": 4000,
   "autoReply": true,
-  "tag": "feishu-link"
+  "tag": "feishu-planner"
 }

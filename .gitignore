@@ -4,3 +4,9 @@ dist/
 .DS_Store
 coverage/
 feishu-link.jsonc
+
+# Generated endpoint and pairing metadata. These files contain real chat,
+# bot, profile, and human allowlist identifiers and must stay local.
+*.feishu-link.jsonc
+pairing.public.json
+/feishu-link-pairing/

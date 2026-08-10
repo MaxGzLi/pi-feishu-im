@@ -1,7 +1,15 @@
 {
   "name": "pi-feishu-link",
-  "version": "0.1.0",
-  "description": "Run your Pi coding agent from Feishu IM — like Claude Code on Slack, but Feishu. Listen for @pi commands in a chat, run them in your local Pi session, and reply with the result. Zero runtime dependencies, powered by lark-cli.",
+  "version": "0.2.0",
+  "description": "Set up, pair, and run multiple Pi coding agents through a Feishu group. Includes guided bot/profile onboarding, strict peer routing, and single-machine or distributed operation.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MaxGzLi/pi-feishu-link.git"
+  },
+  "homepage": "https://github.com/MaxGzLi/pi-feishu-link#readme",
+  "bugs": {
+    "url": "https://github.com/MaxGzLi/pi-feishu-link/issues"
+  },
   "license": "MIT",
   "author": "pi-feishu-link contributors",
   "type": "module",
@@ -24,11 +32,16 @@
     "chat",
     "remote",
     "extension",
-    "bridge"
+    "bridge",
+    "multi-agent",
+    "pi-package"
   ],
   "pi": {
     "extensions": [
       "./src/extension.ts"
+    ],
+    "skills": [
+      "./skills"
     ]
   },
   "scripts": {
@@ -42,6 +55,9 @@
     "@types/node": "^24.0.0",
     "typescript": "^5.9.0",
     "vitest": "^3.2.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
   },
   "engines": {
     "node": ">=18.0.0"

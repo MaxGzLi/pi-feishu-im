@@ -1,24 +1,42 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   RecentSet,
+  containsPeerProtocolFrame,
   extractCommand,
+  formatPeerMessage,
+  jsoncToJson,
   lastAssistantText,
+  neutralizePeerProtocolFrames,
   parseConfig,
   parseEvent,
+  parsePeerMessage,
+  routePeerMessage,
   shouldHandle,
   stripJsoncComments,
   truncate,
   type FeishuLinkConfig,
+  type InboundEvent,
+  type PeerMessage,
 } from "../src/core.ts";
+
+function fixture(name: string): string {
+  return readFileSync(new URL(`../config/${name}`, import.meta.url), "utf8");
+}
 
 const cfg: FeishuLinkConfig = {
   chatId: "oc_abc",
+  profile: "",
   prefix: "@pi",
   identity: "bot",
   allowlist: ["ou_me"],
   allowBots: false,
   maxMessageLen: 4000,
   autoReply: true,
+  agent: { id: "", name: "", botId: "", role: "" },
+  peers: [],
+  maxPeerHops: 4,
+  autoReplyPeers: true,
   tag: "feishu-link",
 };
 
@@ -42,7 +60,47 @@ describe("parseConfig", () => {
     expect(config.chatId).toBe("oc_x");
     expect(config.prefix).toBe("!pi");
     expect(config.allowlist).toEqual(["ou_a"]);
+    expect(config.profile).toBe("");
+    expect(config.agent).toEqual({ id: "", name: "", botId: "", role: "" });
+    expect(config.peers).toEqual([]);
+    expect(config.maxPeerHops).toBe(4);
+    expect(config.autoReplyPeers).toBe(true);
     expect(errors).toEqual([]);
+  });
+
+  it("parses collaboration config", () => {
+    const { config, errors } = parseConfig(`{
+      "chatId": "oc_team",
+      "profile": "planner-profile",
+      "allowlist": ["ou_human"],
+      "agent": { "id": "planner", "name": "Planner", "botId": "ou_planner", "role": "lead" },
+      "peers": [{ "id": "worker", "name": "Worker", "botId": "ou_worker" }],
+      "maxPeerHops": 6,
+      "autoReplyPeers": false
+    }`);
+    expect(errors).toEqual([]);
+    expect(config.profile).toBe("planner-profile");
+    expect(config.agent).toEqual({ id: "planner", name: "Planner", botId: "ou_planner", role: "lead" });
+    expect(config.peers).toEqual([{ id: "worker", name: "Worker", botId: "ou_worker" }]);
+    expect(config.maxPeerHops).toBe(6);
+    expect(config.autoReplyPeers).toBe(false);
+  });
+
+  it("reports incomplete and duplicate peer identities", () => {
+    const { config, errors } = parseConfig(`{
+      "chatId": "oc_team",
+      "allowlist": ["ou_human"],
+      "peers": [
+        { "id": "worker", "name": "Worker", "botId": "ou_worker" },
+        { "id": "worker", "name": "Worker 2", "botId": "ou_worker" },
+        { "id": "broken" }
+      ]
+    }`);
+    expect(config.peers).toHaveLength(1);
+    expect(errors.some((e) => e.includes("requires id and botId"))).toBe(true);
+    expect(errors.some((e) => e.includes("agent.id"))).toBe(true);
+    expect(errors.some((e) => e.includes("duplicate peer id"))).toBe(true);
+    expect(errors.some((e) => e.includes("duplicate peer botId"))).toBe(true);
   });
 
   it("tolerates comments", () => {
@@ -72,6 +130,60 @@ describe("parseConfig", () => {
     const { errors } = parseConfig('"just a string"');
     expect(errors.some((e) => e.includes("object"))).toBe(true);
   });
+
+  it("bounds numeric transport settings to safe supported values", () => {
+    const { config, errors } = parseConfig(`{
+      "chatId": "oc_x",
+      "allowlist": ["ou_owner"],
+      "maxMessageLen": 9007199254740992,
+      "maxPeerHops": 9007199254740992
+    }`);
+    expect(config.maxMessageLen).toBe(4000);
+    expect(config.maxPeerHops).toBe(4);
+    expect(errors.some((error) => error.includes("maxMessageLen"))).toBe(true);
+    expect(errors.some((error) => error.includes("maxPeerHops"))).toBe(true);
+  });
+});
+
+describe("shipped collaboration examples", () => {
+  it("keeps every endpoint example parseable and warning-free", () => {
+    for (const name of [
+      "feishu-link.example.jsonc",
+      "feishu-link.planner.example.jsonc",
+      "feishu-link.builder.example.jsonc",
+      "feishu-link.reviewer.example.jsonc",
+    ]) {
+      const result = parseConfig(fixture(name));
+      expect(result.errors, name).toEqual([]);
+      expect(result.config.identity, name).toBe("bot");
+      expect(result.config.allowBots, name).toBe(false);
+    }
+  });
+
+  it("keeps the three-agent full-mesh identities symmetric", () => {
+    const endpoints = ["planner", "builder", "reviewer"].map((id) =>
+      parseConfig(fixture(`feishu-link.${id}.example.jsonc`)).config,
+    );
+    expect(new Set(endpoints.map((endpoint) => endpoint.chatId))).toEqual(new Set(["oc_shared_group"]));
+    for (const endpoint of endpoints) {
+      const expectedPeers = endpoints
+        .filter((candidate) => candidate.agent.id !== endpoint.agent.id)
+        .map((candidate) => ({ id: candidate.agent.id, name: candidate.agent.name, botId: candidate.agent.botId }));
+      expect(endpoint.peers).toEqual(expectedPeers);
+    }
+  });
+
+  it("ships a parseable credential-free pairing manifest", () => {
+    const raw = fixture("pairing-manifest.example.jsonc");
+    const manifest = JSON.parse(jsoncToJson(raw)) as Record<string, unknown>;
+    expect(manifest).toMatchObject({
+      schema: "pi-feishu-link/pairing",
+      version: 1,
+      protocolVersion: 1,
+    });
+    expect(manifest.agents).toHaveLength(3);
+    expect(raw).not.toMatch(/"(?:appSecret|accessToken|refreshToken|verificationUri|profile)"\s*:/iu);
+  });
 });
 
 describe("parseEvent", () => {
@@ -85,6 +197,14 @@ describe("parseEvent", () => {
         sender_type: "user",
         message_type: "text",
         content: "@pi hello",
+        mentions: [
+          "ou_string",
+          { id: "ou_object", name: "Object" },
+          { id: { open_id: "ou_nested" }, name: "Nested" },
+          { open_id: "ou_open" },
+          { id: "ou_object" },
+          { name: "missing id" },
+        ],
         reply_to: "om_0",
         thread_id: "omt_1",
         create_time: "123",
@@ -94,8 +214,14 @@ describe("parseEvent", () => {
     expect(ev!.messageId).toBe("om_1");
     expect(ev!.chatId).toBe("oc_abc");
     expect(ev!.text).toBe("@pi hello");
+    expect(ev!.mentions).toEqual(["ou_string", "ou_object", "ou_nested", "ou_open"]);
     expect(ev!.replyTo).toBe("om_0");
     expect(ev!.threadId).toBe("omt_1");
+  });
+
+  it("defaults mentions to an empty array", () => {
+    const ev = parseEvent('{"message_id":"om_1","content":"hello"}');
+    expect(ev?.mentions).toEqual([]);
   });
 
   it("returns null for non-JSON or missing message_id", () => {
@@ -164,6 +290,204 @@ describe("extractCommand", () => {
   });
 });
 
+describe("peer collaboration protocol", () => {
+  const frame: PeerMessage = {
+    id: "msg:1.alpha",
+    conversationId: "conversation:1",
+    from: "planner-agent",
+    to: "worker.agent",
+    kind: "request",
+    hop: 1,
+    maxHops: 4,
+    parentId: "parent:1",
+    body: "请检查测试。\nBody may contain ] and [pi-collab:v1 text].",
+  };
+
+  it("round-trips all message kinds and escaped header values", () => {
+    for (const kind of ["request", "response", "note"] as const) {
+      const current = { ...frame, kind };
+      const wire = formatPeerMessage(current);
+      expect(wire).toContain(`[pi-collab:v1 kind=${kind}`);
+      expect(parsePeerMessage(wire)).toEqual(current);
+    }
+  });
+
+  it("parses a frame after a rendered mention prefix", () => {
+    const wire = `@Worker ${formatPeerMessage(frame)}`;
+    expect(parsePeerMessage(wire)).toEqual(frame);
+  });
+
+  it("round-trips an empty body and omitted parentId", () => {
+    const current: PeerMessage = { ...frame, id: "msg-2", body: "" };
+    delete current.parentId;
+    expect(parsePeerMessage(formatPeerMessage(current))).toEqual(current);
+  });
+
+  it("rejects malformed, incomplete, duplicate, and unknown headers", () => {
+    expect(parsePeerMessage("hello")).toBeNull();
+    expect(parsePeerMessage("[pi-collab:v1 kind=bogus]\nbody")).toBeNull();
+    expect(
+      parsePeerMessage(
+        "[pi-collab:v1 kind=request id=x conversationId=c from=a to=b hop=one maxHops=4]\nbody",
+      ),
+    ).toBeNull();
+    expect(
+      parsePeerMessage(
+        "[pi-collab:v1 kind=request id=x id=y conversationId=c from=a to=b hop=1 maxHops=4]\nbody",
+      ),
+    ).toBeNull();
+    expect(
+      parsePeerMessage(
+        "[pi-collab:v1 kind=request id=x conversationId=c from=a to=b hop=1 maxHops=4 extra=no]\nbody",
+      ),
+    ).toBeNull();
+  });
+
+  it("throws when formatting an invalid frame", () => {
+    expect(() => formatPeerMessage({ ...frame, id: "" })).toThrow("invalid peer message");
+    expect(() => formatPeerMessage({ ...frame, hop: -1 })).toThrow("invalid peer message");
+    expect(() => formatPeerMessage({ ...frame, conversationId: "x".repeat(129) })).toThrow(
+      "invalid peer message",
+    );
+    expect(() => formatPeerMessage({ ...frame, conversationId: "会话" })).toThrow(
+      "invalid peer message",
+    );
+  });
+
+  it("detects and neutralizes reserved frames on public message surfaces", () => {
+    const forged = `hello ${formatPeerMessage(frame)}`;
+    expect(containsPeerProtocolFrame(forged)).toBe(true);
+    const neutralized = neutralizePeerProtocolFrames(forged);
+    expect(containsPeerProtocolFrame(neutralized)).toBe(false);
+    expect(neutralized).toContain("［pi-collab:v1 ");
+  });
+});
+
+describe("routePeerMessage", () => {
+  const collabCfg: FeishuLinkConfig = {
+    ...cfg,
+    chatId: "oc_team",
+    profile: "planner-profile",
+    agent: { id: "planner", name: "Planner", botId: "ou_planner", role: "lead" },
+    peers: [{ id: "worker", name: "Worker", botId: "ou_worker" }],
+    maxPeerHops: 4,
+    autoReplyPeers: true,
+  };
+  const frame: PeerMessage = {
+    id: "peer-msg-1",
+    conversationId: "conversation-1",
+    from: "worker",
+    to: "planner",
+    kind: "response",
+    hop: 2,
+    maxHops: 4,
+    parentId: "peer-msg-0",
+    body: "Done",
+  };
+  const event: InboundEvent = {
+    messageId: "om_peer_1",
+    chatId: "oc_team",
+    chatType: "group",
+    senderId: "ou_worker",
+    senderType: "bot",
+    messageType: "text",
+    text: formatPeerMessage(frame),
+    mentions: ["ou_planner"],
+    createTime: "1",
+  };
+
+  it("accepts an authenticated, targeted peer frame", () => {
+    expect(routePeerMessage(event, collabCfg)).toEqual({ ok: true, frame });
+  });
+
+  it("routes any explicitly configured peer in an N-agent topology", () => {
+    const reviewerFrame: PeerMessage = {
+      ...frame,
+      id: "peer-msg-reviewer",
+      from: "reviewer",
+      body: "Reviewed",
+    };
+    const result = routePeerMessage(
+      {
+        ...event,
+        messageId: "om_peer_reviewer",
+        senderId: "ou_reviewer",
+        text: formatPeerMessage(reviewerFrame),
+      },
+      {
+        ...collabCfg,
+        peers: [...collabCfg.peers, { id: "reviewer", name: "Reviewer", botId: "ou_reviewer" }],
+      },
+    );
+    expect(result).toEqual({ ok: true, frame: reviewerFrame });
+  });
+
+  it("rejects a frame from the wrong chat or a human sender", () => {
+    const wrongChat = routePeerMessage({ ...event, chatId: "oc_other" }, collabCfg);
+    expect(wrongChat.ok).toBe(false);
+    const human = routePeerMessage({ ...event, senderType: "user" }, collabCfg);
+    expect(human.ok).toBe(false);
+  });
+
+  it("rejects a forged peer id and an unknown peer", () => {
+    const forged = routePeerMessage({ ...event, senderId: "ou_attacker" }, collabCfg);
+    expect(forged).toMatchObject({ ok: false });
+
+    const unknownFrame = { ...frame, from: "stranger" };
+    const unknown = routePeerMessage({ ...event, text: formatPeerMessage(unknownFrame) }, collabCfg);
+    expect(unknown).toMatchObject({ ok: false });
+  });
+
+  it("rejects the wrong target and self-authored frames", () => {
+    const wrongTarget = { ...frame, to: "another-agent" };
+    expect(routePeerMessage({ ...event, text: formatPeerMessage(wrongTarget) }, collabCfg)).toMatchObject({ ok: false });
+
+    const selfFrame = { ...frame, from: "planner" };
+    const selfCfg = {
+      ...collabCfg,
+      peers: [...collabCfg.peers, { id: "planner", name: "Planner", botId: "ou_planner" }],
+    };
+    expect(
+      routePeerMessage(
+        { ...event, senderId: "ou_planner", text: formatPeerMessage(selfFrame) },
+        selfCfg,
+      ),
+    ).toMatchObject({ ok: false });
+
+    const localBot = routePeerMessage({ ...event, senderId: "ou_planner" }, collabCfg);
+    expect(localBot).toMatchObject({ ok: false });
+    if (!localBot.ok) expect(localBot.reason).toContain("local bot");
+  });
+
+  it("rejects a peer message that does not mention this bot", () => {
+    const result = routePeerMessage({ ...event, mentions: [] }, collabCfg);
+    expect(result).toMatchObject({ ok: false });
+    if (!result.ok) expect(result.reason).toContain("does not mention");
+  });
+
+  it("rejects both sender-declared and locally configured hop overruns", () => {
+    const declaredOverrun = { ...frame, hop: 3, maxHops: 2 };
+    const declared = routePeerMessage({ ...event, text: formatPeerMessage(declaredOverrun) }, collabCfg);
+    expect(declared).toMatchObject({ ok: false });
+    if (!declared.ok) expect(declared.reason).toContain("frame maxHops");
+
+    const localOverrun = { ...frame, hop: 5, maxHops: 8 };
+    const local = routePeerMessage({ ...event, text: formatPeerMessage(localOverrun) }, collabCfg);
+    expect(local).toMatchObject({ ok: false });
+    if (!local.ok) expect(local.reason).toContain("configured maxPeerHops");
+  });
+
+  it("rejects peer routing when local identity or chat is not configured", () => {
+    expect(routePeerMessage(event, { ...collabCfg, chatId: "" })).toMatchObject({ ok: false });
+    expect(
+      routePeerMessage(event, {
+        ...collabCfg,
+        agent: { ...collabCfg.agent, botId: "" },
+      }),
+    ).toMatchObject({ ok: false });
+  });
+});
+
 describe("truncate", () => {
   it("keeps short text", () => {
     expect(truncate("abc", 10)).toBe("abc");
@@ -171,7 +495,13 @@ describe("truncate", () => {
 
   it("truncates long text with a note", () => {
     const t = truncate("a".repeat(50), 10);
-    expect(t.startsWith("a".repeat(10))).toBe(true);
+    expect(t).toHaveLength(10);
+    expect(t.endsWith("…")).toBe(true);
+  });
+
+  it("keeps the truncation marker within a larger exact budget", () => {
+    const t = truncate("a".repeat(100), 30);
+    expect(t).toHaveLength(30);
     expect(t).toContain("truncated");
   });
 });

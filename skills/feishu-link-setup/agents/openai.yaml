@@ -1,0 +1,4 @@
+interface:
+  display_name: "Feishu Link Setup"
+  short_description: "Connect multiple Pi agents through Feishu"
+  default_prompt: "Use $feishu-link-setup to configure and connect multiple Pi agents through one Feishu group."

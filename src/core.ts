@@ -13,6 +13,8 @@
 export interface FeishuLinkConfig {
   /** Chat (chat_id, oc_xxx) that is the command channel. Required. */
   chatId: string;
+  /** Optional lark-cli profile. Empty uses the current/default profile. */
+  profile: string;
   /** Message prefix that triggers pi. "@pi" or "" (respond to everything). */
   prefix: string;
   /** lark-cli identity used to consume events and send messages. */
@@ -28,24 +30,66 @@ export interface FeishuLinkConfig {
   maxMessageLen: number;
   /** Automatically reply to the originating Feishu message when done. */
   autoReply: boolean;
+  /** This agent's stable collaboration identity. Empty fields disable peer routing. */
+  agent: AgentConfig;
+  /** Explicitly trusted peer agents. Bot messages from anyone else are rejected. */
+  peers: PeerConfig[];
+  /** Local hard limit for peer-to-peer message hops. */
+  maxPeerHops: number;
+  /** Automatically send final results for peer requests. */
+  autoReplyPeers: boolean;
   /** Optional label shown in the pi status bar. */
   tag: string;
 }
 
+export interface AgentConfig {
+  id: string;
+  name: string;
+  botId: string;
+  role: string;
+}
+
+export interface PeerConfig {
+  id: string;
+  name: string;
+  botId: string;
+}
+
 export const DEFAULT_CONFIG: FeishuLinkConfig = {
   chatId: "",
+  profile: "",
   prefix: "@pi",
   identity: "bot",
   allowlist: [],
   allowBots: false,
   maxMessageLen: 4000,
   autoReply: true,
+  agent: { id: "", name: "", botId: "", role: "" },
+  peers: [],
+  maxPeerHops: 4,
+  autoReplyPeers: true,
   tag: "feishu-link",
 };
+
+const MAX_CONFIG_MESSAGE_LEN = 30_000;
+const MAX_CONFIG_PEER_HOPS = 16;
 
 export interface ParseResult {
   config: FeishuLinkConfig;
   errors: string[];
+}
+
+function defaultConfig(): FeishuLinkConfig {
+  return {
+    ...DEFAULT_CONFIG,
+    allowlist: [...DEFAULT_CONFIG.allowlist],
+    agent: { ...DEFAULT_CONFIG.agent },
+    peers: DEFAULT_CONFIG.peers.map((peer) => ({ ...peer })),
+  };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 /** Strip // line comments and /* block comments *​/ (string-literal aware). */
@@ -169,32 +213,108 @@ export function parseConfig(raw: string): ParseResult {
     }
   } catch (err) {
     errors.push(`invalid JSON: ${err instanceof Error ? err.message : String(err)}`);
-    return { config: { ...DEFAULT_CONFIG }, errors };
+    return { config: defaultConfig(), errors };
   }
 
   const str = (v: unknown, dflt: string): string => (typeof v === "string" ? v : dflt);
+  const agentData = isRecord(data.agent) ? data.agent : {};
+  const peers: PeerConfig[] = [];
+  if (Array.isArray(data.peers)) {
+    for (const [index, value] of data.peers.entries()) {
+      if (!isRecord(value)) {
+        errors.push(`peers[${index}] must be an object`);
+        continue;
+      }
+      const peer: PeerConfig = {
+        id: str(value.id, ""),
+        name: str(value.name, ""),
+        botId: str(value.botId, ""),
+      };
+      if (!peer.id || !peer.botId) {
+        errors.push(`peers[${index}] requires id and botId`);
+        continue;
+      }
+      peers.push(peer);
+    }
+  }
+  const hasValidMessageLen =
+    typeof data.maxMessageLen === "number" &&
+    Number.isSafeInteger(data.maxMessageLen) &&
+    data.maxMessageLen > 0 &&
+    data.maxMessageLen <= MAX_CONFIG_MESSAGE_LEN;
+  const hasValidPeerHops =
+    typeof data.maxPeerHops === "number" &&
+    Number.isSafeInteger(data.maxPeerHops) &&
+    data.maxPeerHops >= 0 &&
+    data.maxPeerHops <= MAX_CONFIG_PEER_HOPS;
   const config: FeishuLinkConfig = {
     chatId: str(data.chatId, DEFAULT_CONFIG.chatId),
+    profile: str(data.profile, DEFAULT_CONFIG.profile),
     prefix: str(data.prefix, DEFAULT_CONFIG.prefix),
     identity: data.identity === "user" ? "user" : "bot",
     allowlist: Array.isArray(data.allowlist)
       ? data.allowlist.filter((x): x is string => typeof x === "string")
       : [],
     allowBots: data.allowBots === true,
-    maxMessageLen:
-      typeof data.maxMessageLen === "number" && data.maxMessageLen > 0
-        ? Math.floor(data.maxMessageLen)
-        : DEFAULT_CONFIG.maxMessageLen,
+    maxMessageLen: hasValidMessageLen
+      ? (data.maxMessageLen as number)
+      : DEFAULT_CONFIG.maxMessageLen,
     autoReply: data.autoReply !== false,
+    agent: {
+      id: str(agentData.id, DEFAULT_CONFIG.agent.id),
+      name: str(agentData.name, DEFAULT_CONFIG.agent.name),
+      botId: str(agentData.botId, DEFAULT_CONFIG.agent.botId),
+      role: str(agentData.role, DEFAULT_CONFIG.agent.role),
+    },
+    peers,
+    maxPeerHops: hasValidPeerHops
+      ? (data.maxPeerHops as number)
+      : DEFAULT_CONFIG.maxPeerHops,
+    autoReplyPeers: data.autoReplyPeers !== false,
     tag: str(data.tag, DEFAULT_CONFIG.tag),
   };
 
   if (!config.chatId) {
-    errors.push("chatId is required (find it with `lark-cli im +chats-list`)");
+    errors.push("chatId is required (find it with `lark-cli im +chat-list`)");
+  }
+  if (data.maxMessageLen !== undefined && !hasValidMessageLen) {
+    errors.push(`maxMessageLen must be a safe integer between 1 and ${MAX_CONFIG_MESSAGE_LEN}`);
+  }
+  if (data.maxPeerHops !== undefined && !hasValidPeerHops) {
+    errors.push(`maxPeerHops must be a safe integer between 0 and ${MAX_CONFIG_PEER_HOPS}`);
   }
   if (config.allowlist.length === 0 && config.chatId) {
     errors.push("allowlist is empty — anyone in the chat can command pi (add sender open_ids, or use a private chat)");
   }
+  if (config.peers.length > 0 && (!config.agent.id || !config.agent.botId)) {
+    errors.push("agent.id and agent.botId are required when peers are configured");
+  }
+  const peerIds = new Set<string>();
+  const peerBotIds = new Set<string>();
+  const uniquePeers: PeerConfig[] = [];
+  for (const peer of config.peers) {
+    let valid = true;
+    if (peerIds.has(peer.id)) {
+      errors.push(`duplicate peer id: ${peer.id}`);
+      valid = false;
+    }
+    if (peerBotIds.has(peer.botId)) {
+      errors.push(`duplicate peer botId: ${peer.botId}`);
+      valid = false;
+    }
+    if (peer.id === config.agent.id) {
+      errors.push(`peer id duplicates local agent id: ${peer.id}`);
+      valid = false;
+    }
+    if (peer.botId === config.agent.botId) {
+      errors.push(`peer botId duplicates local agent botId: ${peer.botId}`);
+      valid = false;
+    }
+    peerIds.add(peer.id);
+    peerBotIds.add(peer.botId);
+    if (valid) uniquePeers.push(peer);
+  }
+  config.peers = uniquePeers;
   return { config, errors };
 }
 
@@ -211,9 +331,35 @@ export interface InboundEvent {
   messageType: string;
   /** Pre-rendered human-readable text (text/post/image/file …). */
   text: string;
+  /** Mentioned open_ids, normalized from lark-cli string/object mention items. */
+  mentions?: string[];
   replyTo?: string;
   threadId?: string;
   createTime: string;
+}
+
+function mentionId(value: unknown): string {
+  if (typeof value === "string") return value.trim();
+  if (!isRecord(value)) return "";
+  if (typeof value.id === "string") return value.id.trim();
+  if (isRecord(value.id) && typeof value.id.open_id === "string") {
+    return value.id.open_id.trim();
+  }
+  if (typeof value.open_id === "string") return value.open_id.trim();
+  return "";
+}
+
+function parseMentions(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    const id = mentionId(item);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    result.push(id);
+  }
+  return result;
 }
 
 /** Parse one NDJSON line from `lark-cli event consume im.message.receive_v1`. */
@@ -236,6 +382,7 @@ export function parseEvent(line: string): InboundEvent | null {
     senderType: typeof data.sender_type === "string" ? data.sender_type : "",
     messageType: typeof data.message_type === "string" ? data.message_type : "",
     text: typeof data.content === "string" ? data.content : "",
+    mentions: parseMentions(data.mentions),
     replyTo: typeof data.reply_to === "string" ? data.reply_to : undefined,
     threadId: typeof data.thread_id === "string" ? data.thread_id : undefined,
     createTime: typeof data.create_time === "string" ? data.create_time : "",
@@ -285,12 +432,230 @@ export function extractCommand(text: string, prefix: string): CommandExtraction 
 }
 
 // ---------------------------------------------------------------------------
+// Peer collaboration protocol
+// ---------------------------------------------------------------------------
+
+export type PeerMessageKind = "request" | "response" | "note";
+
+export interface PeerMessage {
+  id: string;
+  conversationId: string;
+  from: string;
+  to: string;
+  kind: PeerMessageKind;
+  /** Zero-based hop count. */
+  hop: number;
+  /** Sender-declared conversation hop limit. */
+  maxHops: number;
+  parentId?: string;
+  body: string;
+}
+
+export type PeerRouteResult =
+  | { ok: true; frame: PeerMessage }
+  | { ok: false; reason: string };
+
+const COLLAB_PREFIX = "[pi-collab:v1 ";
+const COLLAB_KEYS = new Set([
+  "kind",
+  "id",
+  "conversationId",
+  "from",
+  "to",
+  "hop",
+  "maxHops",
+  "parentId",
+]);
+
+function encodeHeaderValue(value: string): string {
+  return encodeURIComponent(value).replace(/[!'()*]/g, (char) =>
+    `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+/** Public send/reply surfaces must never be allowed to forge peer frames. */
+export function containsPeerProtocolFrame(text: string): boolean {
+  return text.includes(COLLAB_PREFIX);
+}
+
+/** Make model-authored text human-visible without letting it become a wire frame. */
+export function neutralizePeerProtocolFrames(text: string): string {
+  return text.replaceAll(COLLAB_PREFIX, "［pi-collab:v1 ");
+}
+
+function decodeHeaderValue(value: string): string | null {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
+function isPeerMessageKind(value: string): value is PeerMessageKind {
+  return value === "request" || value === "response" || value === "note";
+}
+
+function parseNonNegativeInt(value: string): number | null {
+  if (!/^(0|[1-9]\d*)$/.test(value)) return null;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+function validPeerField(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(value)
+  );
+}
+
+function validPeerMessage(frame: PeerMessage): boolean {
+  return (
+    validPeerField(frame.id) &&
+    validPeerField(frame.conversationId) &&
+    validPeerField(frame.from) &&
+    validPeerField(frame.to) &&
+    isPeerMessageKind(frame.kind) &&
+    Number.isSafeInteger(frame.hop) &&
+    frame.hop >= 0 &&
+    Number.isSafeInteger(frame.maxHops) &&
+    frame.maxHops >= 0 &&
+    (frame.parentId === undefined || validPeerField(frame.parentId)) &&
+    typeof frame.body === "string"
+  );
+}
+
+/** Serialize a collaboration message into a stable, human-visible wire format. */
+export function formatPeerMessage(frame: PeerMessage): string {
+  if (!validPeerMessage(frame)) throw new TypeError("invalid peer message");
+  const fields = [
+    `kind=${frame.kind}`,
+    `id=${encodeHeaderValue(frame.id)}`,
+    `conversationId=${encodeHeaderValue(frame.conversationId)}`,
+    `from=${encodeHeaderValue(frame.from)}`,
+    `to=${encodeHeaderValue(frame.to)}`,
+    `hop=${frame.hop}`,
+    `maxHops=${frame.maxHops}`,
+  ];
+  if (frame.parentId !== undefined) {
+    fields.push(`parentId=${encodeHeaderValue(frame.parentId)}`);
+  }
+  return `${COLLAB_PREFIX}${fields.join(" ")}]\n${frame.body}`;
+}
+
+/**
+ * Parse a collaboration message. Leading text is allowed because lark-cli may
+ * render an @mention before the protocol header.
+ */
+export function parsePeerMessage(text: string): PeerMessage | null {
+  const start = text.indexOf(COLLAB_PREFIX);
+  if (start < 0) return null;
+  const end = text.indexOf("]", start + COLLAB_PREFIX.length);
+  if (end < 0) return null;
+
+  const header = text.slice(start + COLLAB_PREFIX.length, end).trim();
+  if (!header) return null;
+  const values = new Map<string, string>();
+  for (const token of header.split(/\s+/)) {
+    const separator = token.indexOf("=");
+    if (separator <= 0) return null;
+    const key = token.slice(0, separator);
+    const rawValue = token.slice(separator + 1);
+    if (!COLLAB_KEYS.has(key) || !rawValue || values.has(key)) return null;
+    values.set(key, rawValue);
+  }
+
+  const required = ["kind", "id", "conversationId", "from", "to", "hop", "maxHops"];
+  if (required.some((key) => !values.has(key))) return null;
+
+  const kind = values.get("kind")!;
+  if (!isPeerMessageKind(kind)) return null;
+  const hop = parseNonNegativeInt(values.get("hop")!);
+  const maxHops = parseNonNegativeInt(values.get("maxHops")!);
+  if (hop === null || maxHops === null) return null;
+
+  const decode = (key: string): string | null => decodeHeaderValue(values.get(key)!);
+  const id = decode("id");
+  const conversationId = decode("conversationId");
+  const from = decode("from");
+  const to = decode("to");
+  const parentId = values.has("parentId") ? decode("parentId") : undefined;
+  if (!id || !conversationId || !from || !to || parentId === null) return null;
+
+  const suffix = text.slice(end + 1);
+  let body: string;
+  if (suffix.startsWith("\r\n")) body = suffix.slice(2);
+  else if (suffix.startsWith("\n")) body = suffix.slice(1);
+  else if (suffix.length === 0) body = "";
+  else return null;
+
+  const frame: PeerMessage = {
+    id,
+    conversationId,
+    from,
+    to,
+    kind,
+    hop,
+    maxHops,
+    body,
+    ...(parentId === undefined ? {} : { parentId }),
+  };
+  return validPeerMessage(frame) ? frame : null;
+}
+
+/** Strictly authenticate and route a bot-authored collaboration event. */
+export function routePeerMessage(ev: InboundEvent, cfg: FeishuLinkConfig): PeerRouteResult {
+  if (!cfg.chatId) return { ok: false, reason: "chatId is not configured" };
+  if (ev.chatId !== cfg.chatId) {
+    return { ok: false, reason: `chat ${ev.chatId} not configured` };
+  }
+  if (ev.senderType !== "bot") {
+    return { ok: false, reason: "sender is not a bot" };
+  }
+  if (!cfg.agent.id || !cfg.agent.botId) {
+    return { ok: false, reason: "local agent identity is not configured" };
+  }
+
+  const frame = parsePeerMessage(ev.text);
+  if (!frame) return { ok: false, reason: "missing or invalid pi-collab frame" };
+  if (frame.to !== cfg.agent.id) {
+    return { ok: false, reason: `message target ${frame.to} is not ${cfg.agent.id}` };
+  }
+  if (frame.from === cfg.agent.id) {
+    return { ok: false, reason: "self-authored peer message" };
+  }
+  if (ev.senderId === cfg.agent.botId) {
+    return { ok: false, reason: "message sender is the local bot" };
+  }
+
+  const peer = cfg.peers.find((candidate) => candidate.id === frame.from);
+  if (!peer) return { ok: false, reason: `unknown peer ${frame.from}` };
+  if (peer.botId !== ev.senderId) {
+    return { ok: false, reason: `sender ${ev.senderId} does not match peer ${frame.from}` };
+  }
+  if (!(ev.mentions ?? []).includes(cfg.agent.botId)) {
+    return { ok: false, reason: `message does not mention local bot ${cfg.agent.botId}` };
+  }
+  if (frame.hop > frame.maxHops) {
+    return { ok: false, reason: `hop ${frame.hop} exceeds frame maxHops ${frame.maxHops}` };
+  }
+  if (frame.hop > cfg.maxPeerHops) {
+    return { ok: false, reason: `hop ${frame.hop} exceeds configured maxPeerHops ${cfg.maxPeerHops}` };
+  }
+  return { ok: true, frame };
+}
+
+// ---------------------------------------------------------------------------
 // Text helpers
 // ---------------------------------------------------------------------------
 
 export function truncate(text: string, max: number): string {
   if (text.length <= max) return text;
-  return `${text.slice(0, max)}\n…[truncated ${text.length - max} chars — use the file option for full output]`;
+  if (max <= 0) return "";
+  const marker = "…[truncated]";
+  if (max <= marker.length) {
+    return `${text.slice(0, Math.max(0, max - 1))}…`.slice(0, max);
+  }
+  return `${text.slice(0, max - marker.length)}${marker}`;
 }
 
 /**

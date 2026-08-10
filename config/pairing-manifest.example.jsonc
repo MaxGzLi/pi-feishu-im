@@ -1,0 +1,31 @@
+// Credential-free pairing data for intended operators (not public publication).
+// NEVER add profile names, appSecret, tokens, device codes, credential paths,
+// human allowlists, environment values, or local filesystem paths.
+{
+  "schema": "pi-feishu-link/pairing",
+  "version": 1,
+  "protocolVersion": 1,
+  "pairingId": "pair_example",
+  "topology": "single-machine",
+  "chatId": "oc_shared_group",
+  "agents": [
+    {
+      "id": "planner",
+      "name": "Planner",
+      "botId": "ou_planner_bot",
+      "role": "planner"
+    },
+    {
+      "id": "builder",
+      "name": "Builder",
+      "botId": "ou_builder_bot",
+      "role": "builder"
+    },
+    {
+      "id": "reviewer",
+      "name": "Reviewer",
+      "botId": "ou_reviewer_bot",
+      "role": "reviewer"
+    }
+  ]
+}

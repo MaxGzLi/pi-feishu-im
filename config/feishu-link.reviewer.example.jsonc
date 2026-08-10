@@ -1,0 +1,36 @@
+// Reviewer endpoint. Install/use only profile "pi-reviewer" on this endpoint.
+// Full-mesh example with Planner and Builder using the same chatId.
+{
+  "chatId": "oc_shared_group",
+  "profile": "pi-reviewer",
+  "identity": "bot",
+  "allowBots": false,
+
+  "agent": {
+    "id": "reviewer",
+    "name": "Reviewer",
+    "botId": "ou_reviewer_bot",
+    "role": "reviewer"
+  },
+
+  "peers": [
+    {
+      "id": "planner",
+      "name": "Planner",
+      "botId": "ou_planner_bot"
+    },
+    {
+      "id": "builder",
+      "name": "Builder",
+      "botId": "ou_builder_bot"
+    }
+  ],
+
+  "prefix": "@reviewer",
+  "allowlist": ["ou_human_operator"],
+  "maxPeerHops": 4,
+  "autoReplyPeers": true,
+  "maxMessageLen": 4000,
+  "autoReply": true,
+  "tag": "feishu-reviewer"
+}
