@@ -146,7 +146,9 @@ function startConsumer(pi: ExtensionAPI, state: LinkState, ctx: ExtensionContext
   let child: ChildProcess;
   try {
     child = spawn("lark-cli", ["event", "consume", EVENT_KEY, "--as", cfg.identity], {
-      stdio: ["ignore", "pipe", "pipe"],
+      // stdin must be a pipe that stays open: `event consume` treats stdin EOF
+      // as a shutdown signal, so stdio:"ignore" (/dev/null) kills it instantly.
+      stdio: ["pipe", "pipe", "pipe"],
     });
   } catch (err) {
     state.degraded = true;
