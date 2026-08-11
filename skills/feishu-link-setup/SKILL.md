@@ -154,7 +154,14 @@ Generated files are:
 - One `<agent-id>.feishu-link.jsonc` per agent
 - `pairing.public.json`
 
-Endpoint files are written mode `0600`; the credential-free pairing manifest is mode `0644`. Install each matching endpoint file as `feishu-link.jsonc` in the Pi workspace root, `.pi/feishu-link.jsonc`, or `~/.pi/agent/feishu-link.jsonc`, or set `PI_FEISHU_CONFIG` to its exact path. In multi-machine mode, share the pairing manifest only with intended operators and copy only the matching credential-free endpoint config when needed; “public” means credential-free, not suitable for public internet publication. Never copy lark-cli credentials or the other machine's App Secret/profile store.
+Endpoint files are written mode `0600`; the credential-free pairing manifest is mode `0644`.
+
+Install each endpoint file so that **no two endpoints on one host can resolve to the same config**:
+
+- **Two or more endpoints on this host** — set `PI_FEISHU_CONFIG` to each file's exact absolute path when launching that endpoint, or give every endpoint its own workspace/worktree and install its file there as `feishu-link.jsonc`. State the exact launch command per endpoint.
+- **Exactly one endpoint on this host** — any of the workspace root, `.pi/feishu-link.jsonc`, or `~/.pi/agent/feishu-link.jsonc` works.
+
+`~/.pi/agent/feishu-link.jsonc` is machine-wide: every Pi process without its own config resolves to it and adopts the `agent.id` it contains. Never install more than one endpoint there, and never present it as an option for a multi-endpoint host. Two processes that share a working directory have the same problem and can only be separated with `PI_FEISHU_CONFIG`. Endpoints that collide claim the same identity, which breaks peer routing and delegation; each one reports `identity: CONFLICT` in `/feishu-status` once a live process already holds its ID. In multi-machine mode, share the pairing manifest only with intended operators and copy only the matching credential-free endpoint config when needed; “public” means credential-free, not suitable for public internet publication. Never copy lark-cli credentials or the other machine's App Secret/profile store.
 
 ## 7. Run approved bounded smoke tests on selected routes
 
