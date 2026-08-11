@@ -766,6 +766,81 @@ export function lastAssistantText(entries: ReadonlyArray<unknown>): string | nul
   return null;
 }
 
+// ---------------------------------------------------------------------------
+// Identity claims
+// ---------------------------------------------------------------------------
+
+/**
+ * A record of which local process currently runs an endpoint identity.
+ * Endpoint config resolves per cwd, so two Pi processes that share a cwd — or
+ * that both fall through to the machine-wide config — silently claim the same
+ * `agent.id`. Claims make that collision visible.
+ */
+export interface IdentityClaim {
+  agentId: string;
+  pid: number;
+  cwd: string;
+  configSource: string | null;
+  claimedAt: number;
+}
+
+/** Filesystem-safe name for an agent ID's claim file. */
+export function identityClaimFileName(agentId: string): string {
+  const safe = agentId.replace(/[^A-Za-z0-9._-]/gu, "_");
+  return `${safe || "_"}.json`;
+}
+
+export function parseIdentityClaim(raw: string): IdentityClaim | null {
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!data || typeof data !== "object") return null;
+  const rec = data as Record<string, unknown>;
+  if (typeof rec.agentId !== "string" || !rec.agentId) return null;
+  if (typeof rec.pid !== "number" || !Number.isInteger(rec.pid) || rec.pid <= 0) return null;
+  return {
+    agentId: rec.agentId,
+    pid: rec.pid,
+    cwd: typeof rec.cwd === "string" ? rec.cwd : "",
+    configSource: typeof rec.configSource === "string" ? rec.configSource : null,
+    claimedAt: typeof rec.claimedAt === "number" ? rec.claimedAt : 0,
+  };
+}
+
+export interface IdentityClaimVerdict {
+  /** True when another live process already holds this identity. */
+  conflict: boolean;
+  /** Human-readable explanation, or null when there is no conflict. */
+  reason: string | null;
+}
+
+/**
+ * Decide whether an existing claim blocks this process. A claim held by our own
+ * pid, or left behind by a dead process, is stale and never a conflict.
+ */
+export function evaluateIdentityClaim(args: {
+  existing: IdentityClaim | null;
+  selfPid: number;
+  existingAlive: boolean;
+}): IdentityClaimVerdict {
+  const { existing, selfPid, existingAlive } = args;
+  if (!existing) return { conflict: false, reason: null };
+  if (existing.pid === selfPid) return { conflict: false, reason: null };
+  if (!existingAlive) return { conflict: false, reason: null };
+  const where = existing.cwd ? ` in ${existing.cwd}` : "";
+  const via = existing.configSource ? ` via ${existing.configSource}` : "";
+  return {
+    conflict: true,
+    reason:
+      `agent id "${existing.agentId}" is already held by pid ${existing.pid}${where}${via}. ` +
+      "Two endpoints sharing one identity break peer routing and delegation; " +
+      "give this process its own config with PI_FEISHU_CONFIG.",
+  };
+}
+
 /** FIFO dedup set with a bounded size. */
 export class RecentSet {
   private readonly items: string[] = [];

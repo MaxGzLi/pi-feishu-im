@@ -3,19 +3,23 @@ import { describe, expect, it } from "vitest";
 import {
   RecentSet,
   containsPeerProtocolFrame,
+  evaluateIdentityClaim,
   extractCommand,
   formatPeerMessage,
+  identityClaimFileName,
   jsoncToJson,
   lastAssistantText,
   neutralizePeerProtocolFrames,
   parseConfig,
   parseEvent,
+  parseIdentityClaim,
   parsePeerMessage,
   routePeerMessage,
   shouldHandle,
   stripJsoncComments,
   truncate,
   type FeishuLinkConfig,
+  type IdentityClaim,
   type InboundEvent,
   type PeerMessage,
 } from "../src/core.ts";
@@ -627,6 +631,63 @@ describe("lastAssistantText", () => {
 
   it("returns null for empty entries", () => {
     expect(lastAssistantText([])).toBeNull();
+  });
+});
+
+describe("identity claims", () => {
+  const claim = (over: Partial<IdentityClaim> = {}): IdentityClaim => ({
+    agentId: "builder",
+    pid: 4242,
+    cwd: "/work/pi-exp",
+    configSource: "/work/pi-exp/feishu-link.jsonc",
+    claimedAt: 1_700_000_000_000,
+    ...over,
+  });
+
+  it("makes a filesystem-safe claim file name", () => {
+    expect(identityClaimFileName("builder")).toBe("builder.json");
+    expect(identityClaimFileName("team/one:2")).toBe("team_one_2.json");
+    expect(identityClaimFileName("")).toBe("_.json");
+  });
+
+  it("round-trips a claim", () => {
+    expect(parseIdentityClaim(JSON.stringify(claim()))).toEqual(claim());
+  });
+
+  it("rejects malformed claims", () => {
+    expect(parseIdentityClaim("not json")).toBeNull();
+    expect(parseIdentityClaim(JSON.stringify({ pid: 1 }))).toBeNull();
+    expect(parseIdentityClaim(JSON.stringify({ agentId: "a" }))).toBeNull();
+    expect(parseIdentityClaim(JSON.stringify({ agentId: "a", pid: 0 }))).toBeNull();
+    expect(parseIdentityClaim(JSON.stringify({ agentId: "a", pid: 1.5 }))).toBeNull();
+  });
+
+  it("tolerates a claim missing optional fields", () => {
+    const parsed = parseIdentityClaim(JSON.stringify({ agentId: "a", pid: 7 }));
+    expect(parsed).toEqual({ agentId: "a", pid: 7, cwd: "", configSource: null, claimedAt: 0 });
+  });
+
+  it("reports no conflict when nothing holds the identity", () => {
+    expect(evaluateIdentityClaim({ existing: null, selfPid: 1, existingAlive: false }).conflict).toBe(false);
+  });
+
+  it("reports no conflict for our own claim", () => {
+    expect(evaluateIdentityClaim({ existing: claim({ pid: 99 }), selfPid: 99, existingAlive: true }).conflict).toBe(
+      false,
+    );
+  });
+
+  it("treats a dead holder's claim as stale", () => {
+    expect(evaluateIdentityClaim({ existing: claim(), selfPid: 1, existingAlive: false }).conflict).toBe(false);
+  });
+
+  it("reports a conflict when a live process holds the identity", () => {
+    const verdict = evaluateIdentityClaim({ existing: claim(), selfPid: 1, existingAlive: true });
+    expect(verdict.conflict).toBe(true);
+    expect(verdict.reason).toContain("builder");
+    expect(verdict.reason).toContain("4242");
+    expect(verdict.reason).toContain("/work/pi-exp");
+    expect(verdict.reason).toContain("PI_FEISHU_CONFIG");
   });
 });
 

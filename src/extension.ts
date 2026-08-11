@@ -20,17 +20,21 @@ import {
   DEFAULT_CONFIG,
   RecentSet,
   containsPeerProtocolFrame,
+  evaluateIdentityClaim,
   extractCommand,
   formatPeerMessage,
+  identityClaimFileName,
   lastAssistantText,
   neutralizePeerProtocolFrames,
   parseConfig,
   parseEvent,
+  parseIdentityClaim,
   routePeerMessage,
   shouldHandle,
   truncate,
   usesLegacyPeerProtocolFrame,
   type FeishuLinkConfig,
+  type IdentityClaim,
   type InboundEvent,
   type PeerMessage,
   type PeerRouteRejectCode,
@@ -44,6 +48,8 @@ const MAX_OUTBOUND_ATTEMPTS = 6;
 const MAX_DELEGATIONS_PER_JOB = 8;
 const REQUIRED_PEER_CLI_VERSION = "1.0.85";
 const CONFIG_FILENAMES = ["feishu-link.jsonc", ".pi/feishu-link.jsonc"];
+const GLOBAL_CONFIG_PATH = path.join(os.homedir(), ".pi", "agent", "feishu-link.jsonc");
+const CLAIMS_DIR = path.join(os.homedir(), ".pi", "agent", "feishu-link.claims");
 const JOB_MARKER_PREFIX = "[pi-feishu-link job:";
 const SETUP_SKILL_PATH = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -103,6 +109,8 @@ interface PendingOutbound {
 interface LinkState {
   cfg: FeishuLinkConfig;
   configSource: string | null;
+  /** Set when another live process already holds this endpoint's agent.id. */
+  identityConflict: string | null;
   child: ChildProcess | null;
   ready: boolean;
   stopping: boolean;
@@ -146,6 +154,7 @@ function freshState(): LinkState {
   return {
     cfg: cloneDefaultConfig(),
     configSource: null,
+    identityConflict: null,
     child: null,
     ready: false,
     stopping: false,
@@ -201,10 +210,7 @@ function loadConfig(cwd: string): { cfg: FeishuLinkConfig; source: string | null
     }
   }
 
-  const candidates = [
-    ...CONFIG_FILENAMES.map((file) => path.join(cwd, file)),
-    path.join(os.homedir(), ".pi", "agent", "feishu-link.jsonc"),
-  ];
+  const candidates = [...CONFIG_FILENAMES.map((file) => path.join(cwd, file)), GLOBAL_CONFIG_PATH];
   for (const file of candidates) {
     if (!fs.existsSync(file)) continue;
     try {
@@ -216,6 +222,82 @@ function loadConfig(cwd: string): { cfg: FeishuLinkConfig; source: string | null
     }
   }
   return { cfg: cloneDefaultConfig(), source: null, errors: [] };
+}
+
+/** Label the machine-wide config so a shared identity is obvious in reports. */
+function describeConfigSource(source: string | null): string {
+  if (!source) return "none";
+  if (path.resolve(source) === GLOBAL_CONFIG_PATH) {
+    return `${source} (machine-wide fallback — every Pi process without its own config shares this identity)`;
+  }
+  return source;
+}
+
+// ---------------------------------------------------------------------------
+// Identity claims
+// ---------------------------------------------------------------------------
+
+function claimPath(agentId: string): string {
+  return path.join(CLAIMS_DIR, identityClaimFileName(agentId));
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM means the process exists but belongs to another user.
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+function readIdentityClaim(agentId: string): IdentityClaim | null {
+  try {
+    return parseIdentityClaim(fs.readFileSync(claimPath(agentId), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Record this process as the holder of `agent.id` and report whether another
+ * live process already held it. Claiming is best-effort: a filesystem failure
+ * must never stop the endpoint from starting.
+ */
+function claimIdentity(agentId: string, cwd: string, configSource: string | null): string | null {
+  if (!agentId) return null;
+  const existing = readIdentityClaim(agentId);
+  const verdict = evaluateIdentityClaim({
+    existing,
+    selfPid: process.pid,
+    existingAlive: existing ? isPidAlive(existing.pid) : false,
+  });
+  const claim: IdentityClaim = {
+    agentId,
+    pid: process.pid,
+    cwd,
+    configSource,
+    claimedAt: Date.now(),
+  };
+  try {
+    fs.mkdirSync(CLAIMS_DIR, { recursive: true });
+    fs.writeFileSync(claimPath(agentId), `${JSON.stringify(claim, null, 2)}\n`, "utf8");
+  } catch (err) {
+    log.warn(`could not record identity claim: ${String(err)}`);
+  }
+  return verdict.reason;
+}
+
+/** Drop our claim on shutdown, leaving a newer holder's claim untouched. */
+function releaseIdentity(agentId: string): void {
+  if (!agentId) return;
+  try {
+    const existing = readIdentityClaim(agentId);
+    if (existing && existing.pid !== process.pid) return;
+    fs.rmSync(claimPath(agentId), { force: true });
+  } catch {
+    // Best-effort cleanup; a stale claim is detected by its dead pid.
+  }
 }
 
 function setupSkillPrompt(): string {
@@ -1260,9 +1342,10 @@ async function doctor(state: LinkState): Promise<string> {
   lines.push(`lark-cli: ${version.ok ? version.output.trim() : `FAIL — ${version.error}`}`);
   lines.push(`binary: ${larkBinary()}`);
   lines.push(`profile: ${state.cfg.profile || "(default — use a distinct named profile per endpoint)"}`);
-  lines.push(`config: ${state.configSource ?? "none"}`);
+  lines.push(`config: ${describeConfigSource(state.configSource)}`);
   lines.push(`chat: ${state.cfg.chatId || "missing"}`);
   lines.push(`agent: ${state.cfg.agent.id || "missing"} / ${state.cfg.agent.botId || "missing botId"}`);
+  lines.push(`identity: ${state.identityConflict ? `FAIL — ${state.identityConflict}` : "sole holder on this machine"}`);
   lines.push(`peers: ${state.cfg.peers.map((peer) => `${peer.id}:${peer.botId}`).join(", ") || "none"}`);
   lines.push(`consumer: ${state.ready ? `ready (${state.consumerMode})` : state.degraded ? `FAIL — ${state.degradeReason}` : "not ready"}`);
   lines.push(`peer protocol: ${state.legacyPeerReceived} legacy accepted / ${state.peerRejected} rejected`);
@@ -1303,6 +1386,7 @@ export default function feishuLinkExtension(pi: ExtensionAPI): void {
     const { cfg, source, errors } = loadConfig(ctx.cwd);
     state.cfg = cfg;
     state.configSource = source;
+    state.identityConflict = null;
     for (const error of errors) log.warn(error);
 
     if (!cfg.chatId) {
@@ -1350,6 +1434,9 @@ export default function feishuLinkExtension(pi: ExtensionAPI): void {
         return;
       }
     }
+    state.identityConflict = claimIdentity(cfg.agent.id, ctx.cwd, source);
+    if (state.identityConflict) log.warn(`identity conflict: ${state.identityConflict}`);
+
     await startConsumer(pi, state);
   });
 
@@ -1363,6 +1450,7 @@ export default function feishuLinkExtension(pi: ExtensionAPI): void {
     await stopChildAndWait(state);
     state.child = null;
     state.ready = false;
+    releaseIdentity(state.cfg.agent.id);
   });
 
   pi.on("input", (event, ctx) => {
@@ -1519,8 +1607,9 @@ export default function feishuLinkExtension(pi: ExtensionAPI): void {
     description: "Show Feishu link configuration, connection, and queue state",
     handler: async (_args, ctx) => {
       const lines = [
-        `config: ${state.configSource ?? "none"}`,
+        `config: ${describeConfigSource(state.configSource)}`,
         `agent: ${state.cfg.agent.id || "(legacy single-agent mode)"}`,
+        ...(state.identityConflict ? [`identity: CONFLICT — ${state.identityConflict}`] : []),
         `profile: ${state.cfg.profile || "(default)"}`,
         `chatId: ${state.cfg.chatId || "(not set)"}`,
         `peers: ${state.cfg.peers.map((peer) => peer.id).join(", ") || "none"}`,

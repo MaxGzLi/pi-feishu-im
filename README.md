@@ -278,6 +278,23 @@ pi
 resolved from the Pi working directory. The override is fail-closed: if that exact file is missing
 or invalid, the endpoint does not fall back to another agent's project/global configuration.
 
+> **Set it for every endpoint.** Without an explicit override or a per-directory config, a process
+> falls through to `~/.pi/agent/feishu-link.jsonc` and adopts whatever `agent.id` lives there. Two
+> processes that share a working directory read the same file for the same reason. Either way they
+> become one identity in the group, which breaks peer routing and delegation.
+>
+> Each endpoint claims its `agent.id` in `~/.pi/agent/feishu-link.claims/` at startup. When a live
+> process already holds that identity, the endpoint logs a warning and reports it:
+>
+> ```
+> /feishu-status  →  identity: CONFLICT — agent id "builder" is already held by pid 4242 …
+> /feishu-doctor  →  identity: FAIL — …
+> ```
+>
+> The endpoint still starts, so an existing single-agent deployment keeps working. Claims held by a
+> dead process are stale and ignored. `/feishu-status` also labels the machine-wide config when an
+> endpoint fell back to it.
+
 For multiple agents that may edit code, separate git worktrees remain the recommended default so they
 cannot overwrite the same files or git index:
 
