@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   RecentSet,
   containsPeerProtocolFrame,
+  evaluateBotIdViews,
   evaluateIdentityClaim,
   extractCommand,
   formatPeerMessage,
@@ -12,6 +13,7 @@ import {
   neutralizePeerProtocolFrames,
   parseConfig,
   parseEvent,
+  parseGroupBotIds,
   parseIdentityClaim,
   parsePeerMessage,
   routePeerMessage,
@@ -164,16 +166,29 @@ describe("shipped collaboration examples", () => {
     }
   });
 
-  it("keeps the three-agent full-mesh identities symmetric", () => {
+  it("keeps the three-agent full mesh complete without sharing open_ids between endpoints", () => {
     const endpoints = ["planner", "builder", "reviewer"].map((id) =>
       parseConfig(fixture(`feishu-link.${id}.example.jsonc`)).config,
     );
     expect(new Set(endpoints.map((endpoint) => endpoint.chatId))).toEqual(new Set(["oc_shared_group"]));
+
     for (const endpoint of endpoints) {
       const expectedPeers = endpoints
         .filter((candidate) => candidate.agent.id !== endpoint.agent.id)
-        .map((candidate) => ({ id: candidate.agent.id, name: candidate.agent.name, botId: candidate.agent.botId }));
-      expect(endpoint.peers).toEqual(expectedPeers);
+        .map((candidate) => ({ id: candidate.agent.id, name: candidate.agent.name }));
+      expect(endpoint.peers.map(({ id, name }) => ({ id, name }))).toEqual(expectedPeers);
+    }
+
+    // Each endpoint owns a distinct Feishu application, and an open_id only means
+    // something inside one application's view. A value shared between two endpoint
+    // files would therefore be wrong in at least one of them.
+    const owners = new Map<string, string>();
+    for (const endpoint of endpoints) {
+      const ids = [endpoint.agent.botId, ...endpoint.peers.map((peer) => peer.botId), ...endpoint.allowlist];
+      for (const id of ids) {
+        expect(owners.get(id), `${id} is reused by ${owners.get(id)} and ${endpoint.agent.id}`).toBeUndefined();
+        owners.set(id, endpoint.agent.id);
+      }
     }
   });
 
@@ -701,5 +716,71 @@ describe("RecentSet", () => {
     s.add("d");
     expect(s.has("a")).toBe(false);
     expect(s.has("d")).toBe(true);
+  });
+});
+
+describe("per-application bot id views", () => {
+  const payload = JSON.stringify({
+    ok: true,
+    identity: "bot",
+    data: {
+      items: [
+        { bot_id: "ou_planner_by_builder", bot_name: "Planner" },
+        { bot_id: "ou_builder_self", bot_name: "Builder" },
+        { bot_id: "ou_reviewer_by_builder", bot_name: "Reviewer" },
+      ],
+    },
+  });
+
+  it("reads bot open_ids from a lookup payload preceded by progress output", () => {
+    expect(parseGroupBotIds(`fetching members…\n${payload}`)).toEqual([
+      "ou_planner_by_builder",
+      "ou_builder_self",
+      "ou_reviewer_by_builder",
+    ]);
+  });
+
+  it("separates an empty bot list from an unreadable payload", () => {
+    expect(parseGroupBotIds(JSON.stringify({ data: { items: [] } }))).toEqual([]);
+    expect(parseGroupBotIds("not json at all")).toBeNull();
+    expect(parseGroupBotIds(JSON.stringify({ data: {} }))).toBeNull();
+  });
+
+  it("accepts a config whose IDs all come from this application's own view", () => {
+    expect(evaluateBotIdViews({
+      selfBotId: "ou_builder_self",
+      peers: [
+        { id: "planner", botId: "ou_planner_by_builder" },
+        { id: "reviewer", botId: "ou_reviewer_by_builder" },
+      ],
+      groupBotIds: parseGroupBotIds(payload)!,
+    })).toEqual({ selfMissing: false, peersMissing: [] });
+  });
+
+  it("names every peer whose ID was copied from another endpoint's view", () => {
+    expect(evaluateBotIdViews({
+      selfBotId: "ou_builder_self",
+      peers: [
+        { id: "planner", botId: "ou_planner_by_reviewer" },
+        { id: "reviewer", botId: "ou_reviewer_by_builder" },
+      ],
+      groupBotIds: parseGroupBotIds(payload)!,
+    })).toEqual({ selfMissing: false, peersMissing: ["planner"] });
+  });
+
+  it("flags an own botId that this application cannot see", () => {
+    expect(evaluateBotIdViews({
+      selfBotId: "ou_builder_by_planner",
+      peers: [],
+      groupBotIds: parseGroupBotIds(payload)!,
+    }).selfMissing).toBe(true);
+  });
+
+  it("stays quiet about IDs that are not configured at all", () => {
+    expect(evaluateBotIdViews({
+      selfBotId: "",
+      peers: [{ id: "planner", botId: "" }],
+      groupBotIds: [],
+    })).toEqual({ selfMissing: false, peersMissing: [] });
   });
 });

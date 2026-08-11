@@ -140,7 +140,7 @@ The extension looks for `feishu-link.jsonc` in the project root, then
   "agent": {
     "id": "planner",
     "name": "Planner",
-    "botId": "ou_planner_bot",
+    "botId": "ou_planner_seen_by_planner",
     "role": "planner"
   },
 
@@ -148,17 +148,17 @@ The extension looks for `feishu-link.jsonc` in the project root, then
     {
       "id": "builder",
       "name": "Builder",
-      "botId": "ou_builder_bot"
+      "botId": "ou_builder_seen_by_planner"
     },
     {
       "id": "reviewer",
       "name": "Reviewer",
-      "botId": "ou_reviewer_bot"
+      "botId": "ou_reviewer_seen_by_planner"
     }
   ],
 
   "prefix": "@pi",
-  "allowlist": ["ou_human_operator"],
+  "allowlist": ["ou_operator_seen_by_planner"],
   "maxPeerHops": 4,
   "autoReplyPeers": true,
   "maxMessageLen": 4000,
@@ -175,7 +175,7 @@ The important fields are:
 | `profile` | Name of this endpoint's local `lark-cli` profile. Never copied from the peer. |
 | `identity` | Outbound identity. Peer mode requires `bot`; user identity remains legacy-only. |
 | `allowBots` | Legacy prefix-routing switch. Keep `false`; verified peers use structured routing. |
-| `agent` | This Pi endpoint's stable ID, display name, bot open ID, and collaboration role. |
+| `agent` | This Pi endpoint's stable ID, display name, bot open ID, and collaboration role. Its `botId` is what this endpoint's *own* application sees. |
 | `peers` | Exact public identities allowed to send peer-protocol requests to this endpoint. |
 | `prefix` | Optional compatibility trigger for human messages. Peer routing does not use it. |
 | `allowlist` | Human sender open IDs allowed to command the agent; it is not a bot allowlist. |
@@ -188,6 +188,16 @@ commands. `peers[]` is also the collaboration graph: list every endpoint this Ag
 delegate to for a full mesh, or list only approved role-to-role edges for a restricted topology.
 Each usable edge must be reciprocal: if A lists B, B must also list A so B can authenticate A's
 request and A can authenticate B's response.
+
+> **Every `ou_...` is relative to the application that reported it.** Feishu scopes open IDs to the
+> (entity, viewing application) pair, and each endpoint owns a distinct application, so the same bot
+> has a *different* open ID in every endpoint's config — as do you, in `allowlist`. Read each
+> endpoint's IDs from its own `lark-cli` profile
+> (`--profile <this endpoint> im chat.members bots --chat-id oc_xxx --as bot --json`) and never copy
+> a value between endpoint files. Getting this wrong fails silently: the mention never matches, the
+> bot simply never answers, and nothing is logged. Run `/feishu-doctor` to check it — its
+> `bot id view` line resolves every configured ID against what this endpoint's own application can
+> actually see.
 
 Ready-to-copy configurations are included in:
 
@@ -233,9 +243,9 @@ with intended operators:
   "topology": "single-machine",
   "chatId": "oc_shared_group",
   "agents": [
-    { "id": "planner", "name": "Planner", "botId": "ou_planner_bot", "role": "planner" },
-    { "id": "builder", "name": "Builder", "botId": "ou_builder_bot", "role": "builder" },
-    { "id": "reviewer", "name": "Reviewer", "botId": "ou_reviewer_bot", "role": "reviewer" }
+    { "id": "planner", "name": "Planner", "role": "planner" },
+    { "id": "builder", "name": "Builder", "role": "builder" },
+    { "id": "reviewer", "name": "Reviewer", "role": "reviewer" }
   ]
 }
 ```

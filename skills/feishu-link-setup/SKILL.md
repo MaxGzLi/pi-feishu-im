@@ -118,9 +118,11 @@ Ask the user to choose when multiple chats match. The selected `chatId` must app
 "$PI_FEISHU_LARK_CLI" --profile pi-planner im chat.members bots --chat-id oc_xxx --as bot --json
 ```
 
-Collect one distinct `items[].bot_id` value (`ou_...`) for every configured agent and match it to `bot_name`. Do not infer bot Open IDs from App IDs. If any bot is absent, add it to the group and repeat the read-only checks for every profile.
+**An `ou_...` Open ID identifies an entity only from one application's point of view.** Every endpoint owns a distinct application, so each profile returns a *different* `bot_id` for the same bot — including for the bot that profile owns. An N-endpoint group therefore has N×N bot Open IDs, all distinct, and each endpoint's config may only contain the values its own profile returned. A config populated from another profile's output fails silently: the mention simply never matches and the bot never answers.
 
-Obtain the human allowlist separately. If the operator already knows their `ou_...` Open ID, validate the shape and ask them to confirm it. Otherwise, after confirming the group and listener bound, start one bounded `im.message.receive_v1` consumer and ask the operator to truly @mention that bot with a unique setup phrase. Read only that event's `sender_id`, confirm it with the operator, and stop the consumer. Do not enable user OAuth merely to discover this ID, and do not print the full event in the final setup summary.
+So do not collapse the per-profile results. Build a full matrix instead, keyed by (viewing profile, bot), matching `items[].bot_id` to `bot_name` within each profile's own output. Do not infer bot Open IDs from App IDs. If any bot is absent, add it to the group and repeat the read-only checks for every profile.
+
+Obtain the human allowlist separately, and note that it is viewer-scoped in exactly the same way: the operator has a different `ou_...` under each endpoint's application, so one confirmed ID cannot be reused across endpoints. After confirming the group and listener bound, start one bounded `im.message.receive_v1` consumer **per endpoint profile** and ask the operator to truly @mention that endpoint's bot with a unique setup phrase. Read only that event's `sender_id`, confirm it with the operator, and stop the consumer before moving to the next profile. Do not enable user OAuth merely to discover these IDs, and do not print the full event in the final setup summary.
 
 ## 6. Generate endpoint configs and pairing manifest
 
@@ -132,16 +134,24 @@ Run it first without `--write`:
 node /absolute/path/to/feishu-link-setup/scripts/generate-configs.mjs \
   --topology <chosen-topology> \
   --chat-id oc_xxx \
-  --agent 'planner,Planner,pi-planner,ou_planner,planner' \
-  --agent 'builder,Builder,pi-builder,ou_builder,builder' \
-  --agent 'reviewer,Reviewer,pi-reviewer,ou_reviewer,reviewer' \
-  --human-allowlist ou_human \
+  --agent 'planner,Planner,pi-planner,ou_planner_by_planner,planner' \
+  --agent 'builder,Builder,pi-builder,ou_builder_by_builder,builder' \
+  --agent 'reviewer,Reviewer,pi-reviewer,ou_reviewer_by_reviewer,reviewer' \
+  --view 'planner:builder=ou_builder_by_planner' \
+  --view 'planner:reviewer=ou_reviewer_by_planner' \
+  --view 'builder:planner=ou_planner_by_builder' \
+  --view 'builder:reviewer=ou_reviewer_by_builder' \
+  --view 'reviewer:planner=ou_planner_by_reviewer' \
+  --view 'reviewer:builder=ou_builder_by_reviewer' \
+  --human-view 'planner=ou_human_by_planner' \
+  --human-view 'builder=ou_human_by_builder' \
+  --human-view 'reviewer=ou_human_by_reviewer' \
   --output-dir ./feishu-link-pairing
 ```
 
-Supply `--agent 'id,name,profile,botId,role'` once per endpoint (2-64 entries); values must not contain commas. The former `--agent-a-*`/`--agent-b-*` form remains available only for backward-compatible two-agent invocations and must not be mixed with `--agent`.
+Supply `--agent 'id,name,profile,botId,role'` once per endpoint (2-64 entries); values must not contain commas. Its `botId` is the agent's own Open ID **as its own profile reported it**. Supply `--view '<viewer>:<subject>=ou_xxx'` once per ordered pair of distinct agents, transcribing each value from the viewer profile's own output, and `--human-view '<viewer>=ou_xxx'` once per endpoint. The generator refuses to run when a pair is missing, and rejects any Open ID that appears in two viewers' entries because distinct applications never share one. `--human-allowlist` is rejected for the same reason. The former `--agent-a-*`/`--agent-b-*` form remains available only for backward-compatible two-agent invocations, still requires `--view`, and must not be mixed with `--agent`.
 
-Review all N+1 previews. Confirm that every endpoint config contains `identity: "bot"`, `allowBots: false`, the correct local `profile`, its own `agent`, all other N-1 agents in `peers`, and no credentials. Confirm that `pairing.public.json` contains all public agent descriptors but no profile, allowlist, App ID, secret, token, host assignment, or local path.
+Review all N+1 previews. Confirm that every endpoint config contains `identity: "bot"`, `allowBots: false`, the correct local `profile`, its own `agent`, all other N-1 agents in `peers`, and no credentials. Confirm that every `ou_...` in a given endpoint config came from that endpoint's own profile, and that no Open ID appears in two endpoint configs. Confirm that `pairing.public.json` contains all public agent descriptors but no bot Open ID, profile, allowlist, App ID, secret, token, host assignment, or local path.
 
 The preview contains organization metadata (profile names, chat ID, bot IDs, and human allowlist). Keep it in the current private setup interaction, show only the fields needed for review, and do not paste it into public/shared logs. The generator prints basenames rather than absolute output paths.
 

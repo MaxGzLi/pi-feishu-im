@@ -841,6 +841,59 @@ export function evaluateIdentityClaim(args: {
   };
 }
 
+/**
+ * Bot open_ids in a group, as returned by `im chat.members bots --json`.
+ * Returns null when the payload cannot be read at all, which is not the same
+ * as a group that legitimately contains no bots.
+ */
+export function parseGroupBotIds(raw: string): string[] | null {
+  const start = raw.indexOf("{");
+  if (start < 0) return null;
+  let data: unknown;
+  try {
+    data = JSON.parse(raw.slice(start));
+  } catch {
+    return null;
+  }
+  if (!data || typeof data !== "object") return null;
+  const payload = (data as Record<string, unknown>).data;
+  const container = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : data as Record<string, unknown>;
+  const items = container.items;
+  if (!Array.isArray(items)) return null;
+  const ids: string[] = [];
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const botId = (item as Record<string, unknown>).bot_id;
+    if (typeof botId === "string" && botId) ids.push(botId);
+  }
+  return ids;
+}
+
+export interface BotIdViewVerdict {
+  /** The endpoint's own botId is not in the group as its own application sees it. */
+  selfMissing: boolean;
+  /** Peer IDs whose configured botId this application cannot see. */
+  peersMissing: string[];
+}
+
+/**
+ * An open_id identifies a bot only from one application's point of view, so a
+ * config populated from another endpoint's profile names IDs that this
+ * application will never observe. Mentions then silently fail to match instead
+ * of erroring, which is why this is checked explicitly.
+ */
+export function evaluateBotIdViews(args: {
+  selfBotId: string;
+  peers: Array<{ id: string; botId: string }>;
+  groupBotIds: string[];
+}): BotIdViewVerdict {
+  const visible = new Set(args.groupBotIds);
+  return {
+    selfMissing: Boolean(args.selfBotId) && !visible.has(args.selfBotId),
+    peersMissing: args.peers.filter((peer) => peer.botId && !visible.has(peer.botId)).map((peer) => peer.id),
+  };
+}
+
 /** FIFO dedup set with a bounded size. */
 export class RecentSet {
   private readonly items: string[] = [];

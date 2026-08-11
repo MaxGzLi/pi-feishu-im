@@ -7,6 +7,7 @@ Use this reference after choosing `single-machine` or `multi-machine`.
 - Give every Pi endpoint a distinct Feishu application bot and lark-cli profile.
 - Keep all endpoint bots in the same `oc_...` group.
 - Address a peer with its bot `ou_...` Open ID, never its `cli_...` App ID.
+- Treat every `ou_...` as valid only inside the application that reported it. Because each endpoint owns a distinct application, the same bot has a different Open ID per endpoint; put only an endpoint's own values in its config, and never copy IDs between endpoints.
 - Keep peer trust narrow: `peers[].botId` is authoritative; keep legacy `allowBots` set to `false`.
 - Keep credentials in lark-cli storage. Endpoint JSONC and the pairing manifest must never contain an App Secret, access token, or refresh token.
 - Select the verified CLI binary with `PI_FEISHU_LARK_CLI`. Do not rely on an ambiguous `PATH`.

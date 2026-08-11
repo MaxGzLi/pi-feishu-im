@@ -20,6 +20,7 @@ import {
   DEFAULT_CONFIG,
   RecentSet,
   containsPeerProtocolFrame,
+  evaluateBotIdViews,
   evaluateIdentityClaim,
   extractCommand,
   formatPeerMessage,
@@ -28,6 +29,7 @@ import {
   neutralizePeerProtocolFrames,
   parseConfig,
   parseEvent,
+  parseGroupBotIds,
   parseIdentityClaim,
   routePeerMessage,
   shouldHandle,
@@ -1364,6 +1366,28 @@ async function doctor(state: LinkState): Promise<string> {
       20_000,
     );
     lines.push(`group bot lookup: ${bots.ok ? "ok" : `FAIL — ${bots.error}`}`);
+    if (bots.ok) {
+      const groupBotIds = parseGroupBotIds(bots.output);
+      if (!groupBotIds) {
+        lines.push("bot id view: unreadable — could not read items[].bot_id from the lookup output");
+      } else {
+        const verdict = evaluateBotIdViews({
+          selfBotId: state.cfg.agent.botId,
+          peers: state.cfg.peers,
+          groupBotIds,
+        });
+        const stale = [
+          verdict.selfMissing ? `own botId ${state.cfg.agent.botId}` : "",
+          verdict.peersMissing.length > 0 ? `peer ${verdict.peersMissing.join(", ")}` : "",
+        ].filter(Boolean).join(" and ");
+        lines.push(stale
+          ? `bot id view: FAIL — this profile cannot see ${stale} in the group. ` +
+            "An open_id is scoped to the viewing application, so every endpoint sees a different ID " +
+            "for the same bot. Re-read the IDs under this endpoint's own profile; mentions match " +
+            "silently against these values and never error."
+          : `bot id view: ok — all ${1 + state.cfg.peers.length} configured bot IDs are visible to this profile`);
+      }
+    }
   }
   lines.push("network ports: none required (all endpoints use outbound Feishu WebSocket connections)");
   return lines.join("\n");
