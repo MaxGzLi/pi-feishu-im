@@ -14,20 +14,35 @@ Usage:
   node generate-configs.mjs \\
     --topology single-machine|multi-machine \\
     --chat-id oc_xxx \\
-    --agent 'planner,Planner,pi-planner,ou_xxx,planner' \\
-    --agent 'builder,Builder,pi-builder,ou_yyy,builder' \\
-    [--agent 'reviewer,Reviewer,pi-reviewer,ou_zzz,reviewer'] \\
+    --agent 'planner,Planner,pi-planner,ou_planner_self,planner' \\
+    --agent 'builder,Builder,pi-builder,ou_builder_self,builder' \\
+    --view 'planner:builder=ou_builder_seen_by_planner' \\
+    --view 'builder:planner=ou_planner_seen_by_builder' \\
+    [--human-view 'planner=ou_human_seen_by_planner'] \\
     [options]
+
+Feishu scopes every open_id to the (entity, viewing application) pair, and this
+tool gives each endpoint its own application. The same bot therefore has a
+different ou_ ID in every endpoint's view. Query group membership once per
+lark-cli profile and transcribe the values that profile itself returns; never
+reuse one profile's IDs in another endpoint's config.
 
 Required:
   --topology <value>          single-machine or multi-machine
   --chat-id <oc_xxx>          Shared Feishu group chat ID
   --agent <csv>               Repeat 2-64 times. Fields are:
                               id,name,profile,botId,role
-                              Values must not contain commas.
+                              botId is the agent's own open_id as seen by its
+                              OWN application. Values must not contain commas.
+  --view <viewer:subject=ou_> Repeat once per ordered pair of distinct agents:
+                              the subject's open_id as the viewer's application
+                              sees it.
 
 Options:
-  --human-allowlist <ids>     Comma-separated human ou_ IDs; repeatable
+  --human-view <viewer=ids>   Comma-separated human ou_ IDs as the viewer's
+                              application sees them; repeat once per endpoint
+  --human-allowlist <ids>     Rejected. An open_id is viewer-specific, so a
+                              single global list cannot be right; use --human-view
   --max-peer-hops <n>         Peer protocol hop cap (default: 4; range: 1-16)
   --max-message-len <n>       Outbound text cap (default: 4000; range: 1024-30000)
   --auto-reply-peers <bool>   Must be true for peer mode (default: true)
@@ -72,7 +87,7 @@ const VALUE_OPTIONS = new Set([
   "output-dir",
 ]);
 
-const REPEATABLE_VALUE_OPTIONS = new Set(["agent", "human-allowlist"]);
+const REPEATABLE_VALUE_OPTIONS = new Set(["agent", "human-allowlist", "view", "human-view"]);
 const LEGACY_AGENT_OPTIONS = new Set([
   "agent-a-id",
   "agent-a-name",
@@ -99,6 +114,8 @@ function parseArgs(argv) {
   const values = new Map();
   const humanAllowlist = [];
   const agentSpecs = [];
+  const viewSpecs = [];
+  const humanViewSpecs = [];
   let write = false;
   let force = false;
 
@@ -134,6 +151,10 @@ function parseArgs(argv) {
 
     if (key === "agent") {
       agentSpecs.push(value);
+    } else if (key === "view") {
+      viewSpecs.push(value);
+    } else if (key === "human-view") {
+      humanViewSpecs.push(value);
     } else if (key === "human-allowlist") {
       humanAllowlist.push(value);
     } else {
@@ -143,7 +164,7 @@ function parseArgs(argv) {
   }
 
   if (force && !write) fail("--force requires --write");
-  return { help: false, values, humanAllowlist, agentSpecs, write, force };
+  return { help: false, values, humanAllowlist, agentSpecs, viewSpecs, humanViewSpecs, write, force };
 }
 
 function required(values, key) {
@@ -277,22 +298,120 @@ function assertUnique(agents, property, label) {
   }
 }
 
+// An open_id identifies an entity only from one application's point of view, and every
+// endpoint owns a distinct application. views maps viewer id -> subject id -> open_id;
+// an endpoint config may only ever contain IDs drawn from its own viewer row.
+function makeViews(agents, viewSpecs) {
+  const byId = new Map(agents.map((agent) => [agent.id, agent]));
+  const views = new Map(agents.map((agent) => [agent.id, new Map([[agent.id, agent.botId]])]));
+
+  viewSpecs.forEach((spec, index) => {
+    const label = `--view #${index + 1}`;
+    const equalsAt = spec.indexOf("=");
+    if (equalsAt === -1) fail(`${label} must look like viewer:subject=ou_xxx`);
+    const pair = spec.slice(0, equalsAt).trim();
+    const colonAt = pair.indexOf(":");
+    if (colonAt === -1) fail(`${label} must look like viewer:subject=ou_xxx`);
+    const viewer = pair.slice(0, colonAt).trim();
+    const subject = pair.slice(colonAt + 1).trim();
+    const openId = validateOpenId(`${label} open_id`, spec.slice(equalsAt + 1).trim());
+    if (!byId.has(viewer)) fail(`${label} viewer ${JSON.stringify(viewer)} is not a configured agent id`);
+    if (!byId.has(subject)) fail(`${label} subject ${JSON.stringify(subject)} is not a configured agent id`);
+    if (viewer === subject) {
+      fail(`${label} must not restate an agent's own open_id; supply that as the botId field of --agent`);
+    }
+    const view = views.get(viewer);
+    if (view.has(subject)) fail(`${label} duplicates ${viewer}:${subject}`);
+    view.set(subject, openId);
+  });
+
+  const missing = agents.flatMap((viewer) =>
+    agents
+      .filter((subject) => subject.id !== viewer.id && !views.get(viewer.id).has(subject.id))
+      .map((subject) => `${viewer.id}:${subject.id}`),
+  );
+  if (missing.length > 0) {
+    fail(
+      `every ordered pair of distinct agents needs a --view entry; ${missing.length} missing: ${missing.join(", ")}. ` +
+        "Run the bot-member query once per lark-cli profile and transcribe that profile's own values.",
+    );
+  }
+  return views;
+}
+
+function makeHumanViews(agents, humanViewSpecs) {
+  const byId = new Set(agents.map((agent) => agent.id));
+  const humanViews = new Map(agents.map((agent) => [agent.id, []]));
+
+  humanViewSpecs.forEach((spec, index) => {
+    const label = `--human-view #${index + 1}`;
+    const equalsAt = spec.indexOf("=");
+    if (equalsAt === -1) fail(`${label} must look like viewer=ou_xxx[,ou_yyy]`);
+    const viewer = spec.slice(0, equalsAt).trim();
+    if (!byId.has(viewer)) fail(`${label} viewer ${JSON.stringify(viewer)} is not a configured agent id`);
+    if (humanViews.get(viewer).length > 0) fail(`${label} repeats the ${viewer} view; list every ID in one entry`);
+    const ids = [...new Set(spec.slice(equalsAt + 1).split(",").map((value) => value.trim()).filter(Boolean))];
+    if (ids.length === 0) fail(`${label} must list at least one open_id`);
+    humanViews.set(viewer, ids.map((value) => validateOpenId(`${label} entry`, value)));
+  });
+
+  const covered = agents.filter((agent) => humanViews.get(agent.id).length > 0);
+  if (covered.length > 0 && covered.length !== agents.length) {
+    const missing = agents.map((agent) => agent.id).filter((id) => humanViews.get(id).length === 0);
+    fail(`--human-view must cover every endpoint or none; missing ${missing.join(", ")}`);
+  }
+  return humanViews;
+}
+
+// No open_id can legitimately appear in two viewer rows: distinct applications never
+// hand out the same ID. A collision means one profile's values were copied to another,
+// which would otherwise fail silently at runtime as an unmatched mention.
+function assertViewerScopedIds(views, humanViews) {
+  const owner = new Map();
+  const claim = (openId, viewer, subject) => {
+    const previous = owner.get(openId);
+    if (previous && previous.viewer !== viewer) {
+      fail(
+        `open_id ${openId} appears in both the ${previous.viewer} view (as ${previous.subject}) and the ` +
+          `${viewer} view (as ${subject}). Each endpoint has its own application, so no open_id can appear ` +
+          "in two views; this normally means one profile's values were copied into another endpoint.",
+      );
+    }
+    if (previous) fail(`open_id ${openId} is used for both ${previous.subject} and ${subject} in the ${viewer} view`);
+    owner.set(openId, { viewer, subject });
+  };
+
+  for (const [viewer, entries] of views) {
+    for (const [subject, openId] of entries) claim(openId, viewer, subject);
+  }
+  for (const [viewer, ids] of humanViews) {
+    for (const openId of ids) {
+      const previous = owner.get(openId);
+      if (previous) {
+        fail(
+          `human open_id ${openId} in the ${viewer} view already identifies bot ${previous.subject} in the ` +
+            `${previous.viewer} view; --human-view is for human open_ids only`,
+        );
+      }
+      claim(openId, viewer, "human");
+    }
+  }
+}
+
 function publicAgent(agent) {
-  return { id: agent.id, name: agent.name, botId: agent.botId, role: agent.role };
+  return { id: agent.id, name: agent.name, role: agent.role };
 }
 
-function peerAgent(agent) {
-  return { id: agent.id, name: agent.name, botId: agent.botId };
-}
-
-function makeEndpoint({ chatId, self, agents, humanAllowlist, maxPeerHops, autoReplyPeers, maxMessageLen, autoReply }) {
+function makeEndpoint({ chatId, self, agents, view, humanAllowlist, maxPeerHops, autoReplyPeers, maxMessageLen, autoReply }) {
   return {
     chatId,
     prefix: self.prefix,
     identity: "bot",
     profile: self.profile,
-    agent: publicAgent(self),
-    peers: agents.filter((agent) => agent.id !== self.id).map(peerAgent),
+    agent: { id: self.id, name: self.name, botId: view.get(self.id), role: self.role },
+    peers: agents
+      .filter((agent) => agent.id !== self.id)
+      .map((agent) => ({ id: agent.id, name: agent.name, botId: view.get(agent.id) })),
     maxPeerHops,
     autoReplyPeers,
     allowlist: humanAllowlist,
@@ -311,8 +430,13 @@ function endpointJsonc(endpoint) {
   ].join("\n");
 }
 
-function deterministicPairingId(chatId, agents) {
-  const canonical = [chatId, ...agents.map((agent) => `${agent.id}:${agent.botId}`).sort()].join("|");
+function deterministicPairingId(chatId, views) {
+  const canonical = [
+    chatId,
+    ...[...views]
+      .flatMap(([viewer, entries]) => [...entries].map(([subject, openId]) => `${viewer}>${subject}:${openId}`))
+      .sort(),
+  ].join("|");
   const digest = createHash("sha256").update(canonical, "utf8").digest("hex").slice(0, 16);
   return `pair_${digest}`;
 }
@@ -396,19 +520,17 @@ function main() {
   if (topology === "single-machine") {
     assertUnique(agents, "profile", "single-machine lark-cli profiles");
   }
-  assertUnique(agents, "botId", "bot open_ids");
+  assertUnique(agents, "botId", "self-view bot open_ids");
 
-  const humanAllowlist = [...new Set(
-    parsed.humanAllowlist
-      .flatMap((value) => value.split(","))
-      .map((value) => value.trim())
-      .filter(Boolean)
-      .map((value) => validateOpenId("--human-allowlist entry", value)),
-  )];
-  const botIds = new Set(agents.map((agent) => agent.botId));
-  if (humanAllowlist.some((id) => botIds.has(id))) {
-    fail("--human-allowlist is for human open_ids only; peer bot trust comes from peers[].botId");
+  if (parsed.humanAllowlist.length > 0) {
+    fail(
+      "--human-allowlist cannot be correct: an open_id is scoped to the viewing application, so every endpoint " +
+        "sees a different ID for the same person. Use --human-view '<agent-id>=ou_xxx' once per endpoint.",
+    );
   }
+  const views = makeViews(agents, parsed.viewSpecs);
+  const humanViews = makeHumanViews(agents, parsed.humanViewSpecs);
+  assertViewerScopedIds(views, humanViews);
 
   const maxPeerHops = parseInteger(values, "max-peer-hops", 4, 1, 16);
   const maxMessageLen = parseInteger(values, "max-message-len", 4000, 1024, 30_000);
@@ -418,7 +540,7 @@ function main() {
   }
   const autoReply = parseBoolean(values, "auto-reply", true);
   const pairingId = validatePairingId(
-    optional(values, "pairing-id", deterministicPairingId(chatId, agents)),
+    optional(values, "pairing-id", deterministicPairingId(chatId, views)),
   );
 
   const endpoints = agents.map((self) => ({
@@ -427,7 +549,8 @@ function main() {
       chatId,
       self,
       agents,
-      humanAllowlist,
+      view: views.get(self.id),
+      humanAllowlist: humanViews.get(self.id),
       maxPeerHops,
       autoReplyPeers,
       maxMessageLen,
