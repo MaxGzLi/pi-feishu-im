@@ -1,6 +1,10 @@
 // Credential-free pairing data for intended operators (not public publication).
 // NEVER add profile names, appSecret, tokens, device codes, credential paths,
 // human allowlists, environment values, or local filesystem paths.
+//
+// Bot open_ids are deliberately absent: an open_id is scoped to the viewing
+// application, so no single value here would be correct for every endpoint.
+// Each endpoint reads its own IDs from its own lark-cli profile.
 {
   "schema": "pi-feishu-link/pairing",
   "version": 1,
@@ -12,19 +16,16 @@
     {
       "id": "planner",
       "name": "Planner",
-      "botId": "ou_planner_bot",
       "role": "planner"
     },
     {
       "id": "builder",
       "name": "Builder",
-      "botId": "ou_builder_bot",
       "role": "builder"
     },
     {
       "id": "reviewer",
       "name": "Reviewer",
-      "botId": "ou_reviewer_bot",
       "role": "reviewer"
     }
   ]

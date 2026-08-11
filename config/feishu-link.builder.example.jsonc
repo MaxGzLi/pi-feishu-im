@@ -1,5 +1,9 @@
 // Builder endpoint. Install/use only profile "pi-builder" on this endpoint.
 // Full-mesh example with Planner and Reviewer using the same chatId.
+//
+// Every ou_ below is what THIS endpoint's own Feishu application sees. An open_id
+// is scoped to the (entity, viewing application) pair, so the other endpoints hold
+// different IDs for these same bots. Never copy IDs between endpoint files.
 {
   "chatId": "oc_shared_group",
   "profile": "pi-builder",
@@ -9,7 +13,7 @@
   "agent": {
     "id": "builder",
     "name": "Builder",
-    "botId": "ou_builder_bot",
+    "botId": "ou_builder_seen_by_builder",
     "role": "builder"
   },
 
@@ -17,17 +21,17 @@
     {
       "id": "planner",
       "name": "Planner",
-      "botId": "ou_planner_bot"
+      "botId": "ou_planner_seen_by_builder"
     },
     {
       "id": "reviewer",
       "name": "Reviewer",
-      "botId": "ou_reviewer_bot"
+      "botId": "ou_reviewer_seen_by_builder"
     }
   ],
 
   "prefix": "@builder",
-  "allowlist": ["ou_human_operator"],
+  "allowlist": ["ou_operator_seen_by_builder"],
   "maxPeerHops": 4,
   "autoReplyPeers": true,
   "maxMessageLen": 4000,
